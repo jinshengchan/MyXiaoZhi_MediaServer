@@ -332,6 +332,20 @@ async function list() {
   return out;
 }
 
+/** ★ v1.7.70：只要**总数**（Web 分类卡片用），不解析标签、不映射/序列化整份列表。
+ *  list() 的 CACHED 新鲜就直接拿长度；否则只 walk 数一遍文件（readdir，无 stat/无标签解析），
+ *  几万首也只是几十毫秒。单独缓存，和 list() 的 TTL 各自独立。 */
+let COUNT_CACHE = { ts: 0, n: -1 };
+function count() {
+  const now = Date.now();
+  if (CACHED.list && now - CACHED.ts < TTL) return CACHED.list.length;
+  if (COUNT_CACHE.n >= 0 && now - COUNT_CACHE.ts < TTL) return COUNT_CACHE.n;
+  const files = [];
+  walk(DIR, DIR, files);
+  COUNT_CACHE = { ts: now, n: files.length };
+  return files.length;
+}
+
 /** 电台清单（与 list() 共用缓存，避免每请求都读盘） */
 function radios() {
   if (CACHED.radios) return CACHED.radios;
@@ -341,6 +355,7 @@ function radios() {
 /** 强制重扫（传完歌不想等 TTL 就调 /reindex） */
 function reindex() {
   CACHED = { ts: 0, list: null, radios: null };
+  COUNT_CACHE = { ts: 0, n: -1 };
 }
 
 /**
@@ -415,6 +430,6 @@ function diag() {
 }
 
 module.exports = {
-  list, radios, saveRadios, reindex, absOf, mimeOf, diag, DIR, RADIOS_FILE, hasTags: !!mm,
+  list, count, listSize: count, radios, saveRadios, reindex, absOf, mimeOf, diag, DIR, RADIOS_FILE, hasTags: !!mm,
   fixMojibake, looksBroken, gbkSupported,
 };

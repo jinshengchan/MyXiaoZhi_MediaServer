@@ -272,6 +272,8 @@ input[type=range]{flex:1;accent-color:var(--ac)}
 .tgttl{font-size:10px;color:var(--ok);border:1px solid rgba(52,211,153,.4);border-radius:99px;padding:1px 7px}
 /* 缺集占位行：灰显 + 「缺集」角标 —— 点一下回源重试匹配，匹配不上提示失败 */
 .li.miss{opacity:.55}
+.li.skel{opacity:.42}
+.li.skel .n{color:var(--tx3)}
 .li.miss .a{color:var(--tx3)}
 .misstag{font-size:10px;color:var(--warn);border:1px solid rgba(251,191,36,.45);border-radius:99px;padding:1px 7px;flex:none}
 .resctag{font-size:10px;color:var(--ok);border:1px solid rgba(52,211,153,.45);border-radius:99px;padding:1px 7px;flex:none}
@@ -446,6 +448,10 @@ input[type=range]{flex:1;accent-color:var(--ac)}
 
     <!-- 本地节目（v1.7.33 新栏：扫 /audiobook 挂载目录，走 /api/abl/* → /m/ 直链） -->
     <div id="shelfPaneLocal" style="display:none">
+      <div class="srch" id="ablSrchBar">
+        <input type="text" id="ablQ" placeholder="搜本地书名 / 演播，回车即搜（服务端过滤 + 分页）">
+        <button class="btn pri" id="bAblGo">搜本地节目</button>
+      </div>
       <div class="ttl" style="margin-top:0">
         <span id="ablTtl">本地节目 · 载入中…</span>
         <span class="hint"><a href="#" id="bAblRe2">重扫磁盘</a></span>
@@ -675,8 +681,15 @@ var esc = function (s) {
   });
 };
 /* 曲库分三块：本地 / 在线 / 网络电台。
-   LIB = 服务端 /api/lib 一次给全的三块；Q = 搜索词（本地+电台浏览器内过滤，在线走服务端） */
+   ★ v1.7.70：本地不再随 /api/lib 一次吐全 —— LIB.local 恒为空，真实总数在 LIBN.local；
+   本地列表走 /api/lib/local 服务端分页（LOCD/LOCP），搜索也走服务端 q。
+   LIB = 在线 + 电台两块（/api/lib light=1）；Q = 在线搜索词；LOCD.q = 本地搜索词 */
 var LIB = { local: [], online: [], radios: [] };
+var LIBN = { local: 0, online: 0, radio: 0 };   // 三块总数（服务端 counts，本地也准）
+/* 本地曲库按需分页：LOCD=当前页数据；LOCP=已取页缓存（翻回 0 请求）。
+   size 跟着 LP.size 走；key = q|page|size。 */
+var LOCD = { list: [], total: 0, q: '', loading: false, err: '', seq: 0 };
+var LOCP = {};
 var OFF = { local: false, online: false, radio: false };
 var CLS = { local: false, online: false, radio: false };  // 三块各自的折叠状态
 var ALL = { local: false, radio: false };                 // 本地/电台默认只渲染前 CAP 行
@@ -684,9 +697,23 @@ var CAP = 150;
 var SRES = [], Q = '', CUR = '', PLAYING = false;
 /* 有声书搜索（v1.7.0 起住在「书架」页里）：ABBOOKS=服务端 /api/ab/search 按本汇总的书
    （搜过即进永久缓存，与设备共享同一份）；ABOPEN=点开的是第几本；
-   ABINFO=集表响应；ABEP=已载入的集（分页追加）；ABPAGE=下一页页码 */
+   ABINFO=集表响应（含 total/page/size）；ABEP=**当前页**的集（不再累积追加） */
 var ABQ = '';
-var ABBOOKS = [], ABOPEN = -1, ABINFO = null, ABEP = [], ABPAGE = 1, ABHASMORE = false;
+var ABBOOKS = [], ABOPEN = -1, ABINFO = null, ABEP = [], ABHASMORE = false;
+/* ★ v1.7.67 渐进式详情：点开书不再等集表 ——
+   ① 立刻用搜索结果的集数铺「只有集号」的骨架行（0 请求、零等待）；
+   ② 只请求当前页，回来就把这一页的标题/时长填进去；
+   ③ ABPAGES 记住已加载过的页（翻回去秒开），ABPF 标记在途防重复预取；
+   ④ 首屏填充完成后静默预取下一页，点「下一页」几乎无等待。 */
+var ABPAGES = {}, ABPF = {}, ABSKELSEQ = 0;
+/* ★ v1.7.65：搜索结果详情改用**服务端分页**（和曲库 / 书架详情同款分页条），
+   不再「累积追加 + 加载下一页」。默认每页 50，可自定义 10~100，记住在 localStorage。
+   ★ 上限 100 是硬口径：酷我 albuminfo 的 rn 最多 100，服务端 /api/ab/episodes
+     也把 size 钳到 100 —— 放行 200 会「应答 100 条却按 200 算页数」导致集号错位。
+   服务端 /api/ab/episodes 的 disk 切片与单页懒加载旁路本来就按 page/size 返回单页，
+   天然适配；total 由 rn=1 探针或整本缓存给出，直接拿来算总页数。 */
+var ABPS = { page: 1, size: 50 };
+try { ABPS.size = Math.min(100, Math.max(10, parseInt(localStorage.getItem('msAbDetailPageSize')) || 50)); } catch (e) {}
 /* 书架（v1.7.0）：SHELF=缓存 items；SHELFBOOK=点开的书（纯缓存直读）；
    SHELFPLAY=与 SHELFBOOK.list 对齐的**曲目对象**（title/artist/rid/url ——
    ⚠ 必须是对象，play(t) 只认 t.url / t.rid，传裸字符串会被静默丢弃 = 点了没反应；
@@ -710,20 +737,55 @@ try { SHELP_SZ = Math.min(500, Math.max(10, parseInt(localStorage.getItem('msAbP
 async function loadLib(fresh) {
   $('libTtl').textContent = fresh ? '正在换一批在线…' : '载入中…';
   try {
-    var r = await fetch('/api/lib?n=100' + (fresh ? '&fresh=1' : ''))
+    /* ★ v1.7.70：light=1 —— 服务端不再把几万首本地曲目塞进一个 JSON（原来直接载入失败）。
+       本地总数走 counts.local（服务端一次 walk，毫秒级），集表进本地分类时按需分页拉。 */
+    var r = await fetch('/api/lib?n=100&light=1' + (fresh ? '&fresh=1' : ''))
       .then(function (x) { return x.json(); });
-    LIB.local = r.local || [];
+    LIB.local = [];                       // 恒空：本地曲目只从 /api/lib/local 分页取
     LIB.online = r.online || [];
     LIB.radios = r.radios || [];
     OFF = r.off || OFF;
     var c = r.counts || {};
-    $('pPool').textContent = '曲库 ' + ((c.local || 0) + (c.online || 0))
-      + ' 首 · 电台 ' + (c.radio || 0) + ' 个';
+    LIBN = { local: c.local || 0, online: c.online || 0, radio: c.radio || 0 };
+    $('pPool').textContent = '曲库 ' + (LIBN.local + LIBN.online)
+      + ' 首 · 电台 ' + LIBN.radio + ' 个';
     render();
     if ($('pgRadio').style.display !== 'none') renderRadio();   // 电台页开着就同步刷
   } catch (e) {
     $('libTtl').textContent = '载入失败';
     $('list').innerHTML = '<div class="note">载入失败：' + esc(e.message) + '</div>';
+  }
+}
+
+/** ★ v1.7.70：本地曲库按需取一页（服务端过滤 + 分页），进本地分类 / 搜索 / 翻页时调用。
+ *  先铺骨架行（只有序号）零等待，回来填标题；页进 LOCP 缓存，翻回不重复请求。 */
+async function loadLocalPage(pg, keepScroll) {
+  pg = Math.max(1, pg || 1);
+  var key = LOCD.q + '|' + pg + '|' + LP.size;
+  var seq = ++LOCD.seq;
+  LP.page = pg;
+  if (LOCP[key]) {                        // 翻回已取过的页：0 请求
+    LOCD.list = LOCP[key].list; LOCD.total = LOCP[key].total;
+    LOCD.loading = false; LOCD.err = '';
+    render(); if (keepScroll) window.scrollTo(0, 0);
+    return;
+  }
+  LOCD.loading = true; LOCD.err = '';
+  render();                               // 同步铺骨架 + 分页条（用已知 total）
+  try {
+    var r = await fetch('/api/lib/local?q=' + encodeURIComponent(LOCD.q)
+      + '&page=' + pg + '&size=' + LP.size).then(function (x) { return x.json(); });
+    if (seq !== LOCD.seq) return;          // 发起了更新的请求，丢弃这个迟到的应答
+    if (!r || r.error) { LOCD.err = (r && r.error) || '未知错误'; LOCD.loading = false; render(); return; }
+    LOCD.list = r.list || [];
+    LOCD.total = r.total || 0;
+    LOCD.loading = false;
+    LOCP[key] = { list: LOCD.list, total: LOCD.total };
+    render();
+    if (keepScroll) window.scrollTo(0, 0);
+  } catch (e) {
+    if (seq !== LOCD.seq) return;
+    LOCD.err = e.message; LOCD.loading = false; render();
   }
 }
 
@@ -804,7 +866,8 @@ function detHeader(icon, name, metas, allTag, extraBtn) {
 }
 
 /** 详情分页条（书架同款：首页/上一页/页码输入/下一页/末页 + 每页数输入） */
-function detPager(total, page, size, tag, unit) {
+function detPager(total, page, size, tag, unit, maxSize) {
+  var maxSz = maxSize || 500;
   var np = Math.max(1, Math.ceil(total / size));
   page = Math.min(Math.max(1, page), np);
   var s0 = (page - 1) * size;
@@ -816,7 +879,7 @@ function detPager(total, page, size, tag, unit) {
     + '<span class="pg-btn' + (page >= np ? ' off' : '') + '" data-' + tag + '="next">下一页 ›</span>'
     + '<span class="pg-btn' + (page >= np ? ' off' : '') + '" data-' + tag + '="last" title="最后一页">»</span>'
     + '<span class="pg-i pg-sep">·</span>'
-    + '<span class="pg-i">每页 <input class="sz-in" type="number" min="10" max="500" step="10" value="' + size + '"> ' + unit + '</span>'
+    + '<span class="pg-i">每页 <input class="sz-in" type="number" min="10" max="' + maxSz + '" step="10" value="' + size + '"> ' + unit + '</span>'
     + '<span class="pg-i pg-sep">·</span>'
     + '<span class="pg-i">共 ' + total + ' 条' + (total ? '（本页 ' + (s0 + 1) + '–' + end + '）' : '') + '</span>'
     + '</div>';
@@ -861,58 +924,81 @@ function render() {
   $('libNote').style.display = showCats ? '' : 'none';
   $('pgScache').style.display = (LIBVIEW === 'scache') ? '' : 'none';
   if (showCats) {
-    $('libTtl').textContent = '曲库 · 本地 ' + LIB.local.length + ' 首 · 在线 ' + LIB.online.length + ' 首'
+    $('libTtl').textContent = '曲库 · 本地 ' + LIBN.local + ' 首 · 在线 ' + LIBN.online + ' 首'
       + (SC.total ? ' · 缓存 ' + SC.total + ' 首' : '');
     $('libCats').innerHTML = '<div class="shelf">'
-      + catCard('local', '🎵', '本地音乐库', LIB.local.length, 'NAS 音频文件 · /m/ 直链')
-      + catCard('online', '🌐', '在线音乐库', LIB.online.length, '随机在线池 · /r/ 惰性取链')
+      + catCard('local', '🎵', '本地音乐库', LIBN.local, 'NAS 音频文件 · /m/ 直链 · 按需分页')
+      + catCard('online', '🌐', '在线音乐库', LIBN.online, '随机在线池 · /r/ 惰性取链')
       + catCard('scache', '🧩', '曲库缓存', SC.total || 0, '已解析的取链 rid · 点卡即播')
       + '</div>';
     return;
   }
   if (LIBVIEW === 'scache') { renderScache(); return; }   // 曲库缓存视图有自己的渲染器
-  var list = LIBVIEW === 'local'
-    ? (LQ ? filtL(LIB.local, LQ) : LIB.local)
-    : (Q ? SRES : LIB.online);
-  var np = Math.max(1, Math.ceil(list.length / LP.size));
+  var isLocal = LIBVIEW === 'local';
+  /* ★ v1.7.70：本地列表 = 服务端按页取回的 LOCD.list（已是当前页的切片，不再浏览器端 slice）；
+     在线列表沿用原逻辑（Q ? SRES : LIB.online）在浏览器端切片。 */
+  var list = isLocal ? LOCD.list : (Q ? SRES : LIB.online);
+  var total = isLocal ? LOCD.total : list.length;
+  var np = Math.max(1, Math.ceil(total / LP.size));
   LP.page = Math.min(Math.max(1, LP.page), np);
   var start = (LP.page - 1) * LP.size;
-  var vs = list.slice(start, start + LP.size);
+  var vs = isLocal ? LOCD.list : list.slice(start, start + LP.size);
+  /* 骨架行：本地在等服务端应答时，只有序号没有标题（与在线书详情同款 skel 样式） */
+  var bodyHtml;
+  if (isLocal && LOCD.loading && !LOCD.list.length) {
+    var sk = '';
+    for (var si = 0; si < Math.min(LP.size, Math.max(1, total - start)); si++) {
+      sk += '<div class="li skel"><div class="n">' + (start + si + 1) + '</div>'
+        + '<div class="tx"><div class="a">&nbsp;</div></div></div>';
+    }
+    bodyHtml = sk || '<div class="note" style="padding:8px">正在载入…</div>';
+  } else {
+    bodyHtml = vs.length ? rows(vs, LIBVIEW) : '<div class="note" style="padding:8px">'
+      + (isLocal && LOCD.err ? '载入失败：' + esc(LOCD.err) + ' —— 点分页条重试'
+        : (isLocal ? '这一页没有内容' : '这一页没有内容')) + '</div>';
+  }
   /* 书架同款详情头 + 上下双分页条 + blk 圆角面板列表 */
-  var metas = [list.length + ' 首', LIBVIEW === 'local' ? 'NAS · /m/ 直链' : '在线池 · /r/ 取链'];
-  if (LIBVIEW === 'local' && LQ) metas.push('过滤「' + LQ + '」');
-  if (LIBVIEW === 'online' && Q) metas.push('搜索「' + Q + '」');
-  var pg = detPager(list.length, LP.page, LP.size, 'lpg', '首');
-  box.innerHTML = detHeader(LIBVIEW === 'local' ? '🎵' : '🌐',
-    LIBVIEW === 'local' ? '本地音乐库' : '在线音乐库', metas, LIBVIEW,
-    LIBVIEW === 'online' && !Q ? '<button class="btn sm" data-lnew="1">↻ 换一批</button>' : '')
+  var metas = [total + ' 首', isLocal ? 'NAS · /m/ 直链 · 按需拉取' : '在线池 · /r/ 取链'];
+  if (isLocal && LOCD.loading) metas.push('加载中…');
+  if (isLocal && LOCD.q) metas.push('搜索「' + LOCD.q + '」');
+  if (!isLocal && Q) metas.push('搜索「' + Q + '」');
+  var pg = detPager(total, LP.page, LP.size, 'lpg', '首');
+  box.innerHTML = detHeader(isLocal ? '🎵' : '🌐',
+    isLocal ? '本地音乐库' : '在线音乐库', metas, LIBVIEW,
+    !isLocal && !Q ? '<button class="btn sm" data-lnew="1">↻ 换一批</button>' : '')
     + pg
-    + '<div class="blk"><div class="bl">'
-    + (vs.length ? rows(vs, LIBVIEW) : '<div class="note" style="padding:8px">这一页没有内容</div>')
-    + '</div></div>'
+    + '<div class="blk"><div class="bl">' + bodyHtml + '</div></div>'
     + pg;
   bindPgInputs(box,
-    function (p) { LP.page = Math.max(1, p); render(); window.scrollTo(0, 0); },
-    function (sz) { LP.size = sz; LP.page = 1; try { localStorage.setItem('msLibPageSize', sz); } catch (e) {} render(); });
+    function (p) {
+      LP.page = Math.max(1, p);
+      if (isLocal) loadLocalPage(LP.page, true); else { render(); window.scrollTo(0, 0); }
+    },
+    function (sz) {
+      LP.size = sz; LP.page = 1;
+      try { localStorage.setItem('msLibPageSize', sz); } catch (e) {}
+      LOCP = {};                            // 页大小变了，旧缓存 key 作废
+      if (isLocal) loadLocalPage(1, true); else render();
+    });
   box.onclick = function (e) {
     var el = e.target;
     var g = function (n) { return el.getAttribute ? el.getAttribute(n) : null; };
     if (g('data-libback') != null) { libBackToCats(); return; }
     if (g('data-lnew') != null) { loadLib(true); return; }
     if (g('data-liball') != null) {
-      if (list.length) { play(list[0], LIBVIEW); msg('播放全部：从「' + (list[0].title || list[0].name || '') + '」开始'); }
+      if (vs.length) { play(vs[0], LIBVIEW); msg('播放全部：从本页「' + (vs[0].title || vs[0].name || '') + '」开始'); }
       else msg('列表是空的', 'warn');
       return;
     }
     if (g('data-lpg') != null) {
       var a = g('data-lpg');
-      var npg = Math.max(1, Math.ceil(list.length / LP.size));
+      var npg = Math.max(1, Math.ceil(total / LP.size));
       if (a === 'first') LP.page = 1;
       else if (a === 'prev') LP.page = Math.max(1, LP.page - 1);
       else if (a === 'next') LP.page = Math.min(npg, LP.page + 1);
       else if (a === 'last') LP.page = npg;
-      render();
-      window.scrollTo(0, 0);
+      if (isLocal) loadLocalPage(LP.page, true);   // ★ v1.7.70：本地翻页走服务端
+      else { render(); window.scrollTo(0, 0); }
       return;
     }
     if (g('data-add') != null) { addToPool(SRES[start + (+g('data-add'))]); return; }
@@ -931,6 +1017,12 @@ $('libCats').onclick = function (e) {
   LP.page = 1; LQ = ''; Q = ''; SRES = [];
   $('q').value = '';
   if (LIBVIEW === 'scache') { SC.sel = {}; render(); loadScache(1); return; }
+  /* ★ v1.7.70：进本地分类 → 按需拉第 1 页（不是等 /api/lib 吐全表） */
+  if (LIBVIEW === 'local') {
+    LOCD.q = ''; LOCD.total = LIBN.local; LOCD.list = [];
+    loadLocalPage(1);
+    return;
+  }
   render();
 };
 /* 分页条点击（事件委托，翻页后列表重建） */
@@ -1185,9 +1277,13 @@ async function addToPool(t) {
 /* ---------------- 搜索：本地 + 电台在浏览器里过滤，在线问服务端 ----------------
    有声书搜索已搬去「书架」页（shelfSearch / renderShelf）。 */
 async function doSearch() {
-  /* v1.7.12：本地列表 → 客户端过滤；在线列表 → 问服务端；分类入口页没有搜索框 */
+  /* ★ v1.7.70：本地列表也走**服务端**搜索（几万首时浏览器过滤会卡）；在线列表走 /api/search。 */
   var v = $('q').value.trim();
-  if (LIBVIEW === 'local') { LQ = v; LP.page = 1; render(); return; }
+  if (LIBVIEW === 'local') {
+    LOCD.q = v; LP.page = 1; LOCD.list = []; LOCP = {};
+    loadLocalPage(1, true);
+    return;
+  }
   if (LIBVIEW !== 'online') return;
   Q = v;
   if (!Q) { SRES = []; render(); return; }
@@ -1205,13 +1301,20 @@ async function doSearch() {
   }
 }
 
-/* ---------------- 有声书类目（v1.7.0 重写）----------------
+/* ---------------- 有声书类目（v1.7.0 重写 / v1.7.65 改服务端分页）----------------
    搜索结果按「本」展示为卡片网格（书名 / 主播 / 集数 / 缓存标记）。
-   点一本 → /api/ab/episodes 拉有序集表（缓存优先，miss 才回源并落盘），
-   分页 size=200，hasMore 就继续追加。集行点一下直接播（/r/ 惰性取链）。 */
+   点一本 → /api/ab/episodes 按 page/size 拉**当页**有序集表
+   （已缓存的走 disk 切片；生书走酷我 albuminfo 单页直读，不落整本缓存），
+   上下分页条与书架详情 / 曲库详情同款，默认每页 50（可自定义 10~100，与酷我 rn 上限对齐）。
+   集行点一下直接播（/r/ 惰性取链）；「＋ 缓存」才回源整理整本落盘。 */
 function abCard(b, i) {
+  /* ★ v1.7.65：只有服务端 rn=1 探针确认过（countExact=true）才显示「N 集」；
+     否则 count 只是「本次限量搜回的条数」，显示「≥N 集」避免误导 ——
+     用户实测《遮天》某版本曾显示「5 集」，实际整本几百上千集。 */
+  var cnt = b.count || 0;
+  var cntTxt = b.countExact ? (cnt + ' 集') : ('≥' + cnt + ' 集');
   var badge = b.stale ? '<span class="tagstale">待重搜</span>'
-    : '<span class="tgttl">' + (b.count || 0) + ' 集</span>';
+    : '<span class="tgttl" title="' + (b.countExact ? '酷我专辑精确集数' : '至少这么多集，未拿到精确总集数') + '">' + cntTxt + '</span>';
   if (b.missing) badge += ' <span class="misstag">缺 ' + b.missing + '</span>';
   if (b.cached) badge += ' <span class="tgttl" style="background:#2a7;color:#fff" title="这本书当前书架里缓存的就是这个版本">已缓存</span>';
   return '<div class="bkc" data-ab="' + i + '">'
@@ -1223,30 +1326,178 @@ function abCard(b, i) {
     + '</div>';
 }
 
-async function openAbBook(i, more) {
-  var b = ABBOOKS[i];
-  if (!b) return;
-  if (!more) { ABOPEN = i; ABEP = []; ABPAGE = 1; ABHASMORE = false; }
-  $('shelfTtl').textContent = '「' + (b.book || ABQ) + '」集表整理中…';
+/** 拼集表请求 URL（skeleton=1 另行追加） */
+function abEpsUrl(i, pg, extra) {
+  var b = ABBOOKS[i] || {};
+  return '/api/ab/episodes?q=' + encodeURIComponent(b.book || ABQ)
+    + '&albumId=' + encodeURIComponent(b.albumId || '')
+    + '&source=' + encodeURIComponent(b.source || 'kw')
+    + '&size=' + ABPS.size + '&page=' + pg + (extra || '');
+}
+
+/** 详情视图滚动归位：首次打开回顶部；翻页保持标题可见 */
+function abScroll(keepScroll) {
+  if (keepScroll) {
+    var det = $('shelfBox').querySelector('.det');
+    if (det && det.scrollIntoView) det.scrollIntoView({ block: 'start' });
+  } else window.scrollTo(0, 0);
+}
+
+/** ★ v1.7.67 骨架校准：只取 total、不拉集表。
+ *  搜索结果的 count 在某些书上只是「本次搜回条数」，不可信时才打这个；
+ *  服务端命中永久缓存 0 成本，否则 rn=1 探针 0.1~0.3s。 */
+async function skelAbInfo(i) {
+  var b = ABBOOKS[i]; if (!b) return;
+  var my = ++ABSKELSEQ;
   try {
-    var r = await fetch('/api/ab/episodes?q=' + encodeURIComponent(b.book || ABQ)
-      + '&albumId=' + encodeURIComponent(b.albumId || '')
-      + '&source=' + encodeURIComponent(b.source || 'kw')
-      + '&size=200&page=' + ABPAGE)
-      .then(function (x) { return x.json(); });
-    if (r.error) { msg('集表整理失败：' + r.error, 'err'); renderShelf(); return; }
-    ABINFO = r;
-    (r.episodes || []).forEach(function (e) { ABEP.push(e); });
-    ABHASMORE = !!r.hasMore;
-    ABPAGE++;
+    var r = await fetch(abEpsUrl(i, 1, '&skeleton=1')).then(function (x) { return x.json(); });
+    if (my !== ABSKELSEQ || ABOPEN !== i) return;        // 用户已切走，丢弃
+    if (!r || !(r.total > 0)) return;
+    ABINFO.total = r.total;                              // 校准接口，值本身权威
+    ABINFO.countExact = true;
+    ABINFO.book = r.book || ABINFO.book;
+    ABINFO.narrator = r.narrator || ABINFO.narrator;
+    ABINFO.albumId = r.albumId || ABINFO.albumId;
+    if (r.missing) ABINFO.missing = r.missing;
+    renderShelf();                                       // 骨架行数按新 total 重铺
+  } catch (e) { /* 校准失败不影响按页加载 */ }
+}
+
+/** 静默预取某一页：用户翻到它时已在内存里（不重渲染，除非正停在空页） */
+function prefetchAbPage(pg) {
+  if (ABOPEN < 0 || !ABINFO) return;
+  var np = Math.max(1, Math.ceil((ABINFO.total || 0) / ABPS.size));
+  if (pg < 1 || pg > np || ABPAGES[pg] || ABPF[pg]) return;
+  var i = ABOPEN, sz = ABPS.size;
+  ABPF[pg] = 1;
+  fetch(abEpsUrl(i, pg)).then(function (x) { return x.json(); }).then(function (r) {
+    delete ABPF[pg];
+    if (ABOPEN !== i || sz !== ABPS.size || !r || r.error) return;
+    var rp = r.page || pg;
+    if (ABPAGES[rp]) return;
+    ABPAGES[rp] = r.episodes || [];
+    if (ABPS.page === rp && !ABEP.length) {              // 正停在空骨架页 → 立即补
+      ABEP = ABPAGES[rp];
+      ABINFO.skeleton = false;
+      if (r.total && (r.cache !== 'disk' || r.total > (ABINFO.total || 0))) ABINFO.total = r.total;
+      renderShelf();
+    }
+  }).catch(function () { delete ABPF[pg]; });
+}
+
+/** 拉第 pg 页：已加载过直读内存（零请求）；未加载先铺集号骨架，再填充这一页。 */
+async function loadAbPage(pg, keepScroll) {
+  var i = ABOPEN, b = ABBOOKS[i];
+  if (!b) return;
+  var np = Math.max(1, Math.ceil((ABINFO && ABINFO.total || 0) / ABPS.size));
+  pg = Math.min(Math.max(1, pg || 1), np);
+  ABPS.page = pg;
+  ABINFO.err = null;                       // 重新加载先清上一次的失败标记
+
+  if (ABPAGES[pg]) {                       // ① 命中：翻页秒开
+    ABEP = ABPAGES[pg];
+    ABINFO.skeleton = false;
     renderShelf();
-    if (!more) window.scrollTo(0, 0);   // 首次打开切详情视图，从顶部看起
-    msg((r.cache === 'disk' ? '已从服务端永久缓存直读' : '刚整理完 · 已进永久缓存')
-      + ' · 共 ' + r.total + ' 集（已载 ' + ABEP.length + '）');
-  } catch (e) { msg('集表整理失败：' + e.message, 'err'); renderShelf(); }
+    abScroll(keepScroll);
+    prefetchAbPage(pg + 1);
+    return;
+  }
+
+  ABEP = [];                               // ② 未命中：先出骨架（只有集号）
+  ABINFO.skeleton = true;
+  renderShelf();
+  abScroll(keepScroll);
+  var sz = ABPS.size;                      // 请求途中改「每页条数」=> 本次应答作废
+  try {
+    var r = await fetch(abEpsUrl(i, pg)).then(function (x) { return x.json(); });
+    if (ABOPEN !== i || sz !== ABPS.size) return;   // 切走了 / 换容量了，丢弃
+    if (!r || r.error) {
+      ABINFO.skeleton = false; ABINFO.err = (r && r.error) || '未知错误'; ABEP = [];
+      renderShelf(); msg('集表加载失败：' + ABINFO.err, 'err'); return;
+    }
+    var rp = r.page || pg;
+    var eps = r.episodes || [];
+    /* ★ v1.7.68「集号不从 1 起」的书（服务端探到真实第一集，如 191）：
+       第 1 页本来就是空的 —— 直接跳到有内容的那一页，别让用户对着空列表。
+       只跳一次（epJump 闸门），且只在请求页完全在真实第一集之前时跳。 */
+    if (r.epFirst > 1 && !ABINFO.epJump && (pg * ABPS.size) < r.epFirst) {
+      ABINFO.epJump = 1;
+      ABINFO.epFirst = r.epFirst;
+      ABINFO.skeleton = false;
+      var jumpTo = Math.max(1, Math.ceil(r.epFirst / ABPS.size));
+      msg('本书从第 ' + r.epFirst + ' 集开始 → 已跳到第 ' + jumpTo + ' 页', 'warn');
+      return loadAbPage(jumpTo, keepScroll);
+    }
+    if (r.epFirst > 1) ABINFO.epFirst = r.epFirst;
+    ABPAGES[rp] = eps;
+    if (rp !== pg) ABPAGES[pg] = ABPAGES[pg] || eps;    // ep 定位纠正了页码，别留空洞
+    /* ★ v1.7.68：集数只增不减 —— 永久缓存里可能是当年的**残卷**（遮天缓存 3320 条，
+       探针给的是 3374 集）。以前这里用应答的 total 覆盖，分页条会从 68 页缩回 67 页，
+       尾巴那几页就再也点不到了（服务端已经能按需单页直连补上）。 */
+    /* disk = 永久缓存，可能是当年 15s 预算下的**残卷**（遮天 3320 条 / 真实 3374 集），
+       只增不减；其它来源（探针 / 上游单页直连）的 total 才是准的，按应答为准。 */
+    if (r.total && (r.cache !== 'disk' || r.total > (ABINFO.total || 0))) ABINFO.total = r.total;
+    ABINFO.missing = r.missing || 0;
+    ABINFO.book = r.book || ABINFO.book;
+    ABINFO.narrator = r.narrator || ABINFO.narrator;
+    ABINFO.albumId = r.albumId || ABINFO.albumId;
+    ABINFO.source = r.source || ABINFO.source;
+    ABINFO.lazy = !!r.lazy;
+    ABINFO.cache = r.cache;
+    ABINFO.rev = r.rev || 0;
+    ABINFO.epSeq = !!r.epSeq;
+    ABINFO.skeleton = false;
+    ABPS.page = rp;
+    ABEP = eps;
+    ABHASMORE = !!r.hasMore;
+    renderShelf();
+    abScroll(keepScroll);                 // 首次打开保持在顶部，不跳；翻页保持标题可见
+    prefetchAbPage(rp + 1);
+  } catch (e) {
+    ABINFO.skeleton = false; ABINFO.err = e.message; ABEP = [];
+    renderShelf(); msg('集表加载失败：' + e.message, 'err');
+  }
+}
+/** 点开搜索结果卡：★ 0 请求先出页面 ——
+ *  用搜索结果的集数立刻铺满整页集号骨架，再去校准 total、拉第 1 页。 */
+function openAbBook(i) {
+  var b = ABBOOKS[i]; if (!b) return;
+  ABOPEN = i; ABEP = []; ABHASMORE = false; ABPS.page = 1;
+  ABPAGES = {}; ABPF = {}; ABSKELSEQ = 0;
+  var t0 = (b.count && b.count > 0) ? b.count : 0;
+  ABINFO = {
+    book: b.book || ABQ, narrator: b.narrator || '', albumId: b.albumId || '',
+    source: b.source || 'kw', total: t0, missing: 0,
+    countExact: !!b.countExact, skeleton: true,
+  };
+  /* loadAbPage 的同步段在 fetch 之前就会 renderShelf —— 点开即出骨架，零等待 */
+  if (!t0 || !ABINFO.countExact) skelAbInfo(i);   // 集数不可信 → 后台校准
+  return loadAbPage(1, false);
+}
+/** 分页条操作：first/prev/next/last/跳页/改每页条数 */
+function abGo(op, v) {
+  if (ABOPEN < 0) return;
+  var np = Math.max(1, Math.ceil((ABINFO && ABINFO.total || 0) / ABPS.size));
+  var p = ABPS.page;
+  if (op === 'first') p = 1;
+  else if (op === 'prev') p = Math.max(1, p - 1);
+  else if (op === 'next') p = Math.min(np, p + 1);
+  else if (op === 'last') p = np;
+  else if (op === 'page') p = v;
+  else if (op === 'size') {
+    var s = Math.min(100, Math.max(10, parseInt(v, 10) || 50));
+    var oldFirst = (ABPS.page - 1) * ABPS.size;   // 换容量后尽量停在同一批集附近
+    ABPS.size = s;
+    ABPAGES = {}; ABPF = {};                      // ★ 每页条数变了，旧页缓存全部作废
+    try { localStorage.setItem('msAbDetailPageSize', String(s)); } catch (e) {}
+    p = Math.floor(oldFirst / s) + 1;
+  }
+  return loadAbPage(p, true);
 }
 
 /** ＋ 缓存：不点开书，直接把这本整理进永久缓存（回源一次，putFull 落盘）。
+ *  ★ v1.7.65：必须带 whole=1 —— 否则服务端的「单页懒加载旁路」会直接返回
+ *    酷我 albuminfo 前 200 集（lazy:true）且**不写整本缓存**，这个按钮就形同虚设。
  *  整理完刷新书架 —— 这本书就出现在缓存书单里，R1 / AlphaPi 也能拉到。 */
 async function addAbToCache(i) {
   var b = ABBOOKS[i];
@@ -1256,13 +1507,13 @@ async function addAbToCache(i) {
     var r = await fetch('/api/ab/episodes?q=' + encodeURIComponent(b.book || ABQ)
       + '&albumId=' + encodeURIComponent(b.albumId || '')
       + '&source=' + encodeURIComponent(b.source || 'kw')
-      + '&size=200&page=1')
+      + '&size=100&page=1&whole=1')
       .then(function (x) { return x.json(); });
     if (r.error) { msg('整理失败：' + r.error, 'err'); return; }
     msg('《' + (r.book || b.book) + '》已进永久缓存 · ' + r.total + ' 集'
       + (r.missing ? '（含 ' + r.missing + ' 个缺集占位）' : ''));
     ABBOOKS.splice(i, 1);          // 已进书架的结果卡就撤掉，避免重复＋
-    ABOPEN = -1; ABINFO = null; ABEP = [];
+    ABOPEN = -1; ABINFO = null; ABEP = []; ABPAGES = {}; ABPF = {}; ABSKELSEQ = 0;
     await loadShelf();
   } catch (e) { msg('整理失败：' + e.message, 'err'); }
 }
@@ -1271,6 +1522,7 @@ async function addAbToCache(i) {
  *  服务端用「书名 第N集」精确词回源搜这一集（落雪同款搜法 —— 整本全量拉取会截断漏集，
  *  但单集精确词能搜到，同一专辑或其它专辑都能救）。整本重搜又慢（三路并行 + 全量
  *  枚举几十秒）又危险（上游吐截断缓存会把旧表里真的好集降级成缺集占位）。
+ *  ★ v1.7.65：带 whole=1 跳过单页懒加载旁路，确保走的是缓存表的缺集救援。
  *  救回即填进缓存（占位换真集，所有设备共享可见），找不到提示失败（占位保留）。 */
 async function retryMissingEp(info, ep, onDone) {
   msg('第 ' + ep + ' 集缺 —— 精确词救援搜索中…');
@@ -1278,7 +1530,7 @@ async function retryMissingEp(info, ep, onDone) {
     var r = await fetch('/api/ab/episodes?q=' + encodeURIComponent(info.book || '')
       + '&albumId=' + encodeURIComponent(info.albumId || '')
       + '&source=' + encodeURIComponent(info.source || 'kw')
-      + '&size=200&ep=' + ep + '&rescue=1')
+      + '&size=100&ep=' + ep + '&rescue=1&whole=1')
       .then(function (x) { return x.json(); });
     if (r.error) { msg('重试失败：' + r.error, 'err'); if (onDone) onDone(null, r); return; }
     var hit = null;
@@ -1288,7 +1540,7 @@ async function retryMissingEp(info, ep, onDone) {
     if (onDone) {
       /* ★ 原地补行模式：调用方拿 hit 直接改当前行，不重开整本 ——
          页码、滚动位置、已追加的集全都不动（重开整本必跳页/塌列表） */
-      if (hit) msg('第 ' + ep + ' 集救援成功（' + (hit.rescued ? '精确词搜到 · ' : '') + '已填进缓存），开始播放');
+      if (hit) msg('第 ' + ep + ' 集救援成功（' + (hit.rescued ? '跨专辑补的 · ' : '') + '已填进缓存），开始播放');
       else msg('救援失败 —— 精确词也搜不到第 ' + ep + ' 集（占位保留，以后可再试）', 'warn');
       onDone(hit, r);
       return;
@@ -1297,7 +1549,7 @@ async function retryMissingEp(info, ep, onDone) {
       play({ title: hit.title, artist: r.narrator || '', album: r.book || '',
         source: hit.source || r.source || 'kw', rid: hit.rid,
         url: lazyAbUrl(hit, r) }, 'online');
-      msg('第 ' + ep + ' 集救援成功（' + (hit.rescued ? '精确词搜到 · ' : '') + '已填进缓存），开始播放');
+      msg('第 ' + ep + ' 集救援成功（' + (hit.rescued ? '跨专辑补的 · ' : '') + '已填进缓存），开始播放');
     } else {
       msg('救援失败 —— 精确词也搜不到第 ' + ep + ' 集（占位保留，以后可再试）', 'warn');
     }
@@ -1842,7 +2094,8 @@ $('bBack').onclick = function (e) {
 /* ---- 有声书搜索（住在书架页）---- */
 async function shelfSearch() {
   ABQ = $('shelfQ').value.trim();
-  if (!ABQ) { ABBOOKS = []; ABOPEN = -1; ABINFO = null; ABEP = []; renderShelf(); return; }
+  ABPS.page = 1;                       // ★ v1.7.65：换词重搜，别把上一本的页码带过来
+  if (!ABQ) { ABBOOKS = []; ABOPEN = -1; ABINFO = null; ABEP = []; ABPAGES = {}; ABPF = {}; ABSKELSEQ = 0; ABHASMORE = false; renderShelf(); return; }
   $('shelfTtl').textContent = '🔍「' + ABQ + '」回源搜索中（kw 全量，约 10~30 秒）…';
   try {
     /* ★ v1.7.23：一律 fresh=1 真搜 —— 书架里有匹配也不再直接吃缓存：
@@ -1851,7 +2104,7 @@ async function shelfSearch() {
     var r = await fetch('/api/ab/search?q=' + encodeURIComponent(ABQ) + '&n=50&fresh=1')
       .then(function (x) { return x.json(); });
     ABBOOKS = r.books || [];
-    ABOPEN = -1; ABINFO = null; ABEP = [];
+    ABOPEN = -1; ABINFO = null; ABEP = []; ABPAGES = {}; ABPF = {}; ABSKELSEQ = 0;
     $('bShelfBack').style.display = '';    // 有搜索结果了，右上角出「回到书架」
     renderShelf();
     $('shelfTtl').textContent = '🔍「' + ABQ + '」· ' + ABBOOKS.length + ' 本'
@@ -2204,6 +2457,10 @@ $('grpName').onkeydown = function (e) { if (e.key === 'Enter') $('bGrpAdd').clic
    ABLB=书单（/api/abl/books）；ABLBK=点开的书（/api/abl/eps，合集父级回 subs）；
    ABLPLAY=与 ABLBK.episodes 对齐的可播曲目（url 由服务端补成绝对 /m/ 地址）。 */
 var ABLB = [], ABLBK = null, ABLPLAY = [], ABL_LAST = 0, ABLPAGE = 1, ABL_SZ = 100;
+/* ★ v1.7.70：本地书单也改**服务端分页 + 搜索**（原来 /api/abl/books 一次吐几百本）。
+   ABLT=书单总数（服务端 total）、ABLQ=搜索词、ABLPAGE0=书单当前页（ABLPAGE 留给集表详情）。 */
+var ABLT = 0, ABLQ = '', ABLPAGE0 = 1, ABLB_SZ = 60, ABLHASMORE = false;
+try { ABLB_SZ = Math.min(200, Math.max(12, parseInt(localStorage.getItem('msAblBookPageSize')) || 60)); } catch (e) {}
 var SHESUB = 'online';   // 当前子栏：online / local（切主 tab 时进来只加载当前栏）
 function ablDur(sec) {
   sec = parseInt(sec, 10) || 0;
@@ -2223,10 +2480,13 @@ function ablFullName(b) {
   if (!n) return sr;
   return (sr && sr !== n) ? (sr + ' · ' + n) : n;
 }
-async function loadAbl() {
+async function loadAbl(keepScroll) {
   $('ablTtl').textContent = '本地节目 · 载入中…';
   try {
-    var r = await fetch('/api/abl/books').then(function (x) { return x.json(); });
+    /* ★ v1.7.70：显式带 page/size → 服务端只回这一页；q 也在服务端过滤。
+       设备端只读 ?q=（不带 page）拿全量做模糊打分，行为不变。 */
+    var r = await fetch('/api/abl/books?page=' + ABLPAGE0 + '&size=' + ABLB_SZ
+      + '&q=' + encodeURIComponent(ABLQ)).then(function (x) { return x.json(); });
     if (r.off) {
       ABLB = [];
       $('ablBox').innerHTML = '<div class="note">本地有声书库已在「音源」页关闭 —— 打开后才能看到这里的节目。</div>';
@@ -2234,12 +2494,28 @@ async function loadAbl() {
       return;
     }
     ABLB = (r.books || []).slice();
+    ABLT = r.total != null ? r.total : ABLB.length;
+    ABLHASMORE = !!r.hasMore;
     ABLBK = null; ABLPLAY = [];
-    $('ablTtl').textContent = '本地节目 · ' + ABLB.length + ' 本 · ' + esc(r.dir || '/audiobook');
+    $('ablTtl').textContent = '本地节目 · ' + ABLT + ' 本 · ' + esc(r.dir || '/audiobook')
+      + (ABLQ ? ' · 搜索「' + ABLQ + '」' : '');
     renderAbl();
+    if (keepScroll) window.scrollTo(0, 0);
   } catch (e) {
     $('ablBox').innerHTML = '<div class="note">载入失败：' + esc(e.message) + '</div>';
   }
+}
+
+/** 本地书单翻页：由书单页的分页条触发（集表详情的分页走 openAblBook） */
+function ablBookPage(op, v) {
+  var np = Math.max(1, Math.ceil(ABLT / ABLB_SZ));
+  if (op === 'input') ABLPAGE0 = Math.max(1, v || 1);
+  else if (op === 'first') ABLPAGE0 = 1;
+  else if (op === 'prev') ABLPAGE0 = Math.max(1, ABLPAGE0 - 1);
+  else if (op === 'next') ABLPAGE0 = Math.min(np, ABLPAGE0 + 1);
+  else if (op === 'last') ABLPAGE0 = np;
+  else if (op === 'size') { ABLB_SZ = Math.min(200, Math.max(12, v || 60)); ABLPAGE0 = 1; try { localStorage.setItem('msAblBookPageSize', ABLB_SZ); } catch (e) {} }
+  loadAbl(true);
 }
 function renderAbl() {
   var box = $('ablBox');
@@ -2250,25 +2526,39 @@ function renderAbl() {
     box.innerHTML = ablListHtml();
   }
   bindAblEvents(box);
+  /* ★ v1.7.70：书单页(ABLBK 为空)的页码/每页数输入框 → 书单分页；书详情 → 集表分页 */
   Array.prototype.forEach.call(box.querySelectorAll('.pg-in'), function (inp) {
-    function apply() { var v = parseInt(inp.value, 10); openAblBook(ABLBK.id, v >= 1 ? v : 1); }
+    function apply() {
+      var v = parseInt(inp.value, 10);
+      if (ABLBK) openAblBook(ABLBK.id, v >= 1 ? v : 1);
+      else ablBookPage('input', v);
+    }
     inp.addEventListener('change', apply);
     inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); apply(); } });
   });
   Array.prototype.forEach.call(box.querySelectorAll('.sz-in'), function (inp) {
-    function apply() { var v = parseInt(inp.value, 10) || 100; ABL_SZ = Math.min(500, Math.max(10, v)); openAblBook(ABLBK.id, 1); }
+    function apply() {
+      var v = parseInt(inp.value, 10) || 0;
+      if (ABLBK) { ABL_SZ = Math.min(500, Math.max(10, v || 100)); openAblBook(ABLBK.id, 1); }
+      else ablBookPage('size', v);
+    }
     inp.addEventListener('change', apply);
-    inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); ABL_SZ = Math.min(500, Math.max(10, parseInt(inp.value, 10) || 100)); openAblBook(ABLBK.id, 1); } });
+    inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); apply(); } });
   });
 }
 /* 书卡网格：与在线节目 .bkc 同款，封面有 sidecar 就贴图（失败露 emoji） */
 function ablListHtml() {
-  if (!ABLB.length) return '<div class="note">本地节目目录里还没有书 —— 把「书名-第N集-标题」命名的音频放进 '
-    + '<code>/audiobook</code>，再点右上「重扫磁盘」。</div>';
+  if (!ABLB.length) return '<div class="note">'
+    + (ABLQ ? '本地节目里没搜到「' + esc(ABLQ) + '」—— 换个词或清空搜索。'
+      : '本地节目目录里还没有书 —— 把「书名-第N集-标题」命名的音频放进 '
+        + '<code>/audiobook</code>，再点右上「重扫磁盘」。') + '</div>';
   var eps = 0;
   ABLB.forEach(function (b) { eps += b.count || 0; if ((b.subs || []).length) (b.subs || []).forEach(function (s) { }); });
-  var html = '<div class="ttl" style="margin-top:0"><span>📁 本地节目 · ' + ABLB.length + ' 本 / ' + eps + ' 集</span></div>'
-    + '<div class="shelf">';
+  /* ★ v1.7.70：书单分页条（本页 ABLB.length 本 / 全库 ABLT 本），与书架详情同款 detPager。 */
+  var pager = detPager(ABLT, ABLPAGE0, ABLB_SZ, 'ablbpg', '本', 200);
+  var html = '<div class="ttl" style="margin-top:0"><span>📁 本地节目 · 第 ' + ABLPAGE0 + ' 页 / 共 '
+    + ABLT + ' 本（本页 ' + eps + ' 集）</span></div>'
+    + pager + '<div class="shelf">';
   ABLB.forEach(function (b, i) {
     var badge = '<span class="tgttl">' + (b.count || 0) + ' 集</span>'
       + (b.durSec ? '<span class="tgttl">' + ablDur(b.durSec) + '</span>' : '');
@@ -2281,7 +2571,7 @@ function ablListHtml() {
       + '<div class="bn">' + esc([b.author, b.narrator, b.year].filter(Boolean).join(' · ')) + '</div>'
       + '</div>';
   });
-  return html + '</div>';
+  return html + '</div>' + pager;
 }
 /* 合集父级：只列子书卡，点开再进子书集表 */
 function ablCollHtml() {
@@ -2380,6 +2670,13 @@ function bindAblEvents(box) {
       else if (op === 'last') openAblBook(ABLBK.id, Math.ceil((ABLBK.total || 0) / ABL_SZ));
       return;
     }
+    /* ★ v1.7.70：书单分页条（ABLBK 为空时），走服务端重拉一页 */
+    if (g('data-ablbpg') != null) {
+      var bop = g('data-ablbpg');
+      ablBookPage(bop === 'first' ? 'first' : bop === 'prev' ? 'prev'
+        : bop === 'next' ? 'next' : 'last');
+      return;
+    }
     var abe = g('data-abe');
     if (abe != null) { var abt = ABLPLAY[+abe]; if (abt) play(abt, 'local'); }
   };
@@ -2390,12 +2687,14 @@ function bindAblEvents(box) {
 function goShelfTop(st) {
   if (st === 'online') {
     SHELFBOOK = null; SHELFPLAY = []; SHELF_LAST = 0; SHELPAGE = 1; selExit();
-    ABQ = ''; ABBOOKS = []; ABOPEN = -1; ABINFO = null; ABEP = []; ABHASMORE = false;
+    ABQ = ''; ABBOOKS = []; ABOPEN = -1; ABINFO = null; ABEP = []; ABPAGES = {}; ABPF = {}; ABSKELSEQ = 0; ABHASMORE = false;
+    ABPS.page = 1;                     // ★ v1.7.65：退到顶层，页码一并归位
     $('shelfQ').value = '';
     $('bShelfBack').style.display = 'none';
     loadShelf();
   } else {
     ABLBK = null; ABLPLAY = []; ABLPAGE = 1;
+    ABLPAGE0 = 1; ABLQ = ''; $('ablQ').value = '';   // ★ v1.7.70：回顶层重置本地书单搜索/页码
     loadAbl();
   }
   window.scrollTo(0, 0);
@@ -2416,6 +2715,13 @@ Array.prototype.forEach.call(document.querySelectorAll('.subtab'), function (t) 
 /* v1.7.33：点栏目标题 = 回到该栏顶层（书详情里点一下就退回书单） */
 $('shelfTtl').onclick = function () { goShelfTop('online'); };
 $('ablTtl').onclick = function () { goShelfTop('local'); };
+/* ★ v1.7.70：本地书单搜索走服务端 q + 分页 */
+function ablSearch() {
+  ABLQ = $('ablQ').value.trim(); ABLPAGE0 = 1; ABLBK = null; ABLPLAY = [];
+  loadAbl(true);
+}
+$('bAblGo').onclick = function (e) { e.preventDefault(); ablSearch(); };
+$('ablQ').onkeydown = function (e) { if (e.key === 'Enter') { e.preventDefault(); ablSearch(); } };
 $('bAblRe2').onclick = function (e) {
   e.preventDefault();
   var b = this; b.disabled = true;
@@ -2449,8 +2755,8 @@ async function loadShelf() {
 
 /* 视图切换（落雪点歌单式，用户定稿）：书架页三种**整页**视图 ——
    ① 列表视图：搜索结果卡 + 缓存书卡网格（默认）
-   ② 搜索详情视图：点了搜索结果的书 → 整页集表（追加式「加载下一页」）
-   ③ 书详情视图：点了缓存书 → 整页集表（上下分页条）
+   ② 搜索详情视图：点了搜索结果的书 → 当页集表（★ v1.7.65 上下分页条，服务端分页）
+   ③ 书详情视图：点了缓存书 → 整页集表（上下分页条，本地 slice）
    点书 = 切到详情视图，详情顶部有「← 返回」—— 不再把列表追加在页面底部。 */
 function renderShelf() {
   var box = $('shelfBox');
@@ -2460,7 +2766,8 @@ function renderShelf() {
     $('shelfTtl').textContent = '📖 ' + (SHELFBOOK.book || '');
   } else if (ABOPEN >= 0 && ABINFO) {
     html = searchDetailHtml();
-    $('shelfTtl').textContent = '🎧 ' + (ABINFO.book || ABQ);
+    $('shelfTtl').textContent = '🎧 ' + (ABINFO.book || ABQ)
+      + (ABINFO.skeleton ? ' · 正在加载集表…' : '');
   } else {
     html = shelfListHtml();
   }
@@ -2573,48 +2880,73 @@ function bookDetailHtml() {
       + '<div class="n">' + (e.ep || (gi + 1)) + '</div>'
       + '<div class="tx"><div class="a">' + esc(e.title || '(未命名)') + '</div></div>'
       + (isMiss ? '<div class="misstag">缺集 · 点击重试</div>' : '')
-      + (!isMiss && e.rescued ? '<div class="resctag">补</div>' : '')
+      + (!isMiss && (e.rescued || e.seqFixed) ? '<div class="resctag">补</div>' : '')
       + (e.duration && !isMiss ? '<div class="d">' + esc(e.duration) + '</div>' : '')
       + '</div>';
   }
   return html + '</div></div>' + pgBar();
 }
 
-/* ② 搜索详情视图（整页）：顶部返回行 + 封面头 + 集表（追加式「加载下一页」） */
+/* ② 搜索详情视图（整页）：顶部返回行 + 封面头 + **上下分页条** + 当页集表
+   ★ v1.7.65：和书架详情 / 曲库详情同款 detPager()，不再「加载下一页」。
+   默认每页 50（可自定义 10~100，记在 localStorage），页码/每页数都走服务端分页。
+   ★ 上限 100 = 酷我 albuminfo 的 rn 上限，服务端 size 也钳 100，两边口径必须一致。 */
 function searchDetailHtml() {
+  var total = ABINFO.total || 0;
+  var start = (ABPS.page - 1) * ABPS.size;
+  /* 未加载时按「这一页应该有多少集」铺骨架行；已加载则以真实集表为准
+     （缺集占位的书真实行数会少于骨架行数，以应答为准）。 */
+  var cnt = Math.max(0, Math.min(ABPS.size, total - start));
+  var loaded = !ABINFO.skeleton;          // 骨架态才铺集号占位（空结果页不要重铺）
+  var rows = loaded ? ABEP.length : cnt;
+  var pgBar = total > 0 ? detPager(total, ABPS.page, ABPS.size, 'apg', '集', 100) : '';
+  var stateTxt = ABINFO.skeleton ? '正在加载集表…'
+    : (ABINFO.lazy ? '按需单页直读'
+    : (ABINFO.cache === 'disk' ? '已从缓存直读 · rev' + (ABINFO.rev || 0)
+    : (ABINFO.cache === 'probe' ? '已取到总集数' : '刚整理 · 已进永久缓存')));
   var html = '<div class="ttl" style="margin-top:0"><span>🎧 ' + esc(ABINFO.book || '')
-    + ' · ' + ABINFO.total + ' 集'
+    + (total ? ' · ' + total + ' 集' : '')
     + (ABINFO.missing ? '（缺 ' + ABINFO.missing + '）' : '') + '</span>'
     + '<span></span></div>'
     + '<div class="det"><div class="cv"><span class="cvg"></span><span>🎧</span></div>'
     + '<div class="dt"><h2>' + esc(ABINFO.book || '') + '</h2>'
     + '<div class="dm"><span>' + esc(ABINFO.narrator || '') + '</span>'
-    + '<span>' + ABINFO.total + ' 集</span>'
+    + '<span>' + (total ? total + ' 集' : '集数获取中') + '</span>'
     + (ABINFO.missing ? '<span class="misstag">缺 ' + ABINFO.missing + ' 集</span>' : '')
-    + '<span>' + (ABINFO.cache === 'disk' ? '已从缓存直读 · rev' + (ABINFO.rev || 0) : '刚整理 · 已进永久缓存') + '</span>'
+    + (ABINFO.epFirst > 1 ? '<span class="misstag">从第 ' + ABINFO.epFirst + ' 集开始</span>' : '')
+    + '<span>' + stateTxt + '</span>'
     + '</div>'
     + '<div class="dbtns">'
-    + (ABEP.length ? '<button class="btn pri sm" data-aall="1">▶ 播放全部</button>' : '')
+    + (ABEP.length ? '<button class="btn pri sm" data-aall="1">▶ 播放本页</button>' : '')
     + '<button class="btn sm" data-dback="results">← 回到搜索结果</button>'
     + '</div></div></div>'
+    + pgBar
     + '<div class="blk"><div class="bl">';
-  for (var j = 0; j < ABEP.length; j++) {
-    var it = ABEP[j];
+  for (var j = 0; j < rows; j++) {
+    var it = loaded ? ABEP[j] : null;
+    if (!it) {
+      /* ★ v1.7.67 骨架行：只有集号，标题位留白 —— 这一页的集表还在路上 */
+      html += '<div class="li skel" title="这一集正在加载"><div class="n">' + (start + j + 1) + '</div>'
+        + '<div class="tx"><div class="a">&nbsp;</div></div></div>';
+      continue;
+    }
     var miss = !!it.missing;
     html += '<div class="li' + (miss ? ' miss' : (CUR && CUR === it.url ? ' cur' : '')) + '" data-ae="' + j + '"'
       + (miss ? ' title="缺集占位 —— 点一下回源重试匹配"' : '') + '>'
-      + '<div class="n">' + (it.ep || (j + 1)) + '</div>'
+      + '<div class="n">' + (it.ep || (start + j + 1)) + '</div>'
       + '<div class="tx"><div class="a">' + esc(it.title || '(未命名)') + '</div></div>'
       + (miss ? '<div class="misstag">缺集 · 点击重试</div>' : '')
-      + (!miss && it.rescued ? '<div class="resctag">补</div>' : '')
+      + (!miss && (it.rescued || it.seqFixed) ? '<div class="resctag">补</div>' : '')
       + (it.duration && !miss ? '<div class="d">' + esc(it.duration) + '</div>' : '')
       + (miss ? '' : '<div class="plus" data-aep="' + j + '">＋</div>')
       + '</div>';
   }
-  if (ABHASMORE) {
-    html += '<div class="bmore" data-abmore="1">加载下一页（已载 ' + ABEP.length + ' / ' + ABINFO.total + '）…</div>';
+  if (!rows) {
+    html += '<div class="note">' + (ABINFO.err
+      ? ('加载失败：' + esc(ABINFO.err) + ' —— 点上面的分页条重试')
+      : (total ? '本页没有集' : '正在获取集数…')) + '</div>';
   }
-  return html + '</div></div>';
+  return html + '</div></div>' + pgBar;
 }
 
 /* 书架页统一事件绑定：搜索结果段（data-ab / data-sadd / data-ae…）与
@@ -2633,27 +2965,40 @@ function bindShelfEvents(box) {
       return;
     }
     if (g('data-dback') === 'results') {
-      ABOPEN = -1; ABINFO = null; ABEP = [];
+      ABOPEN = -1; ABINFO = null; ABEP = []; ABPAGES = {}; ABPF = {}; ABSKELSEQ = 0;
       renderShelf();
       window.scrollTo(0, 0);
       return;
     }
     /* ---- 搜索结果段 ---- */
     if (g('data-sadd') != null) { addAbToCache(+g('data-sadd')); return; }   // ＋ 直接整理进缓存
-    if (g('data-abmore') != null) { openAbBook(ABOPEN, true); return; }
-    if (g('data-aback') != null) { ABOPEN = -1; ABINFO = null; ABEP = []; renderShelf(); return; }
+    /* ★ v1.7.65：搜索详情统一分页条（和书架详情同款交互） */
+    if (g('data-apg') != null) { abGo(g('data-apg')); return; }
+    /* ▶ 播放本页：Web 是单曲播放器，没有播放队列 —— 从本页第一集起播
+       （原来「播放全部」是没绑事件的死按钮） */
+    if (g('data-aall') != null) {
+      var ap = ABEP.filter(function (x) { return x && !x.missing; });
+      if (!ap.length) { msg('本页没有可播放的集', 'err'); return; }
+      play(ap[0], 'online');
+      return;
+    }
+    /* 单集 ＋：加入曲库（和其它列表的 ＋ 同口径；原来也是死按钮） */
+    if (g('data-aep') != null) { addToPool(ABEP[+g('data-aep')]); return; }
+    if (g('data-aback') != null) { ABOPEN = -1; ABINFO = null; ABEP = []; ABPAGES = {}; ABPF = {}; ABSKELSEQ = 0; renderShelf(); return; }
+    /* ★ v1.7.65：data-ae 挂在 .li 行上，点在 .tx .a / .n / .d 里时 target 不带它，
+       必须读 arow 的属性 —— 和下面缓存书单段 data-se 的兜底同口径。 */
     var arow = el.closest ? el.closest('.li') : null;
-    if (arow && g('data-ae') != null) {
-      var ai2 = +g('data-ae');
+    if (arow && arow.getAttribute('data-ae') != null) {
+      var ai2 = +arow.getAttribute('data-ae');
       var it2 = ABEP[ai2];
       if (it2 && it2.missing) {
         retryMissingEp(ABINFO, it2.ep || (ai2 + 1), function (hit, r) {
           if (!hit) return;            // 失败：原地不动，占位保留可再试
-          /* ★ 原地补行：不重开整本（openAbBook 会把已追加的集塌回前 200 条、滚动归零） */
+          /* ★ 原地补行：不重开整本（重开会跳回第 1 页、滚动归零） */
           it2.missing = 0; it2.rid = hit.rid;
           if (hit.title) it2.title = hit.title;
           it2.source = hit.source || it2.source || ABINFO.source || 'kw';
-          it2.rescued = 1;
+          it2.rescued = hit.rescued ? 1 : 0;   // v1.7.69：服务端只在跨专辑补来时才给 1
           if (ABINFO.missing > 0) ABINFO.missing--;
           it2.url = lazyAbUrl(it2, r);
           renderShelf();
@@ -2691,7 +3036,7 @@ function bindShelfEvents(box) {
           e2.missing = 0; e2.rid = hit.rid;
           if (hit.title) e2.title = hit.title;
           e2.source = hit.source || e2.source || SHELFBOOK.source || 'kw';
-          e2.rescued = 1;
+          e2.rescued = hit.rescued ? 1 : 0;    // v1.7.69：同上，同专辑救回不标「补」
           if (SHELFBOOK.missing > 0) SHELFBOOK.missing--;
           SHELFPLAY[gi2] = { title: e2.title, artist: SHELFBOOK.narrator || '',
             album: SHELFBOOK.book || '', source: e2.source, rid: e2.rid,
@@ -2738,8 +3083,12 @@ function bindShelfEvents(box) {
       openShelfBook(sbi);
     }
   };
-  /* 页码 / 每页集数输入框（上下两条分页条各一份）：回车或失焦生效 */
+  /* 页码 / 每页集数输入框：两个详情视图互斥，但分页条共用 .pg-in/.sz-in。
+     ★ v1.7.65：按当前视图分流 —— 搜索详情走 abGo()（服务端分页），
+       书架详情仍走本地 slice（整本已在内存里）。 */
+  function abDetailMode() { return !SHELFBOOK && ABOPEN >= 0 && !!ABINFO; }
   function jumpTo(p) {
+    if (abDetailMode()) { abGo('page', p); return; }
     var npg = Math.max(1, Math.ceil(SHELFBOOK.list.length / SHELP_SZ));
     SHELPAGE = Math.min(Math.max(1, p), npg);
     renderShelf();
@@ -2759,8 +3108,9 @@ function bindShelfEvents(box) {
   });
   Array.prototype.forEach.call(box.querySelectorAll('.sz-in'), function (inp) {
     function apply() {
-      var v = parseInt(inp.value) || 100;
-      v = Math.min(500, Math.max(10, v));
+      var v = parseInt(inp.value) || (abDetailMode() ? ABPS.size : SHELP_SZ);
+      v = Math.min(abDetailMode() ? 100 : 500, Math.max(10, v));
+      if (abDetailMode()) { abGo('size', v); return; }
       var oldFirst = (SHELPAGE - 1) * SHELP_SZ;   /* 换页容量后仍停在当前这页开头附近 */
       SHELP_SZ = v;
       try { localStorage.setItem('msAbPageSize', String(v)); } catch (e) {}
@@ -2937,7 +3287,7 @@ $('bShelfBat').onclick = function (e) {
 /* 回到书架：收起搜索结果与详情，只看缓存书单 */
 $('bShelfBack').onclick = function (e) {
   e.preventDefault();
-  ABQ = ''; ABBOOKS = []; ABOPEN = -1; ABINFO = null; ABEP = [];
+  ABQ = ''; ABBOOKS = []; ABOPEN = -1; ABINFO = null; ABEP = []; ABPAGES = {}; ABPF = {}; ABSKELSEQ = 0;
   $('shelfQ').value = '';
   $('bShelfBack').style.display = 'none';
   loadShelf();

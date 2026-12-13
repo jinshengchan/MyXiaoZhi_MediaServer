@@ -133,7 +133,9 @@ function migratePoison() {
     if (!bad.size) continue;
     for (const ep of bad) delete rec.rescued[String(ep)];
     const before = rec.list.length;
-    rec.list = rec.list.filter(x => !(x && x.rescued && bad.has(Number(x.ep) || 0)));
+    // ★ v1.7.69：识别「救援行」改用永久标记 resc —— 展示用的 rescued 现在只在跨专辑时为真，
+    //   同专辑救援行的 rescued 是 false，拿它当身份判据会漏删毒行 / 误伤上游真集。
+    rec.list = rec.list.filter(x => !(x && (x.rescued || x.resc) && bad.has(Number(x.ep) || 0)));
     if (rec.list.length !== before) {
       rec.total = rec.list.length;
       rec.count = rec.list.length;
@@ -256,9 +258,18 @@ function fillGaps(list) {
 const epCmp = (a, b) => (Number(a.ep) > 0 ? a.ep : 1e9) - (Number(b.ep) > 0 ? b.ep : 1e9)
   || String(a.title).localeCompare(String(b.title), 'zh-Hans-CN', { numeric: true });
 
-function applyRescued(rescued, list) {
+function applyRescued(rescued, list, recAlbumId) {
   const m = (rescued && typeof rescued === 'object') ? rescued : null;
   if (!m) return { list: list.slice(), applied: 0, dropped: 0 };   // ★ v1.7.19 恒新数组（下游补回不动上游原表）
+  /* ★ v1.7.69：「补」角标读端自愈 —— 老记档（v1.7.68 及以前）不管同不同专辑都写了
+     rescued:true，读盘铺回时按 albumId 重算一次：同专辑 = 本书自己漏抓的集 ⇒ 不标；
+     跨专辑 / 拿不到专辑号 = 沿用记档。这样历史缓存不用清也不会满屏「补」。 */
+  const recAlb = String(recAlbumId || '').trim();
+  const tagOf = (r) => {
+    const ca = String(r && r.albumId || '').trim();
+    if (!ca || !recAlb) return !!(r && r.rescued);
+    return ca !== recAlb;
+  };
   let applied = 0, dropped = 0;
   const out = [];
   for (const x of list) {
@@ -268,14 +279,14 @@ function applyRescued(rescued, list) {
     //   否则 putFull 刷新后救援结果被当成「上游真集」丢弃，救回的集又变回缺集。
     const xMiss = !!x.missing || !String(x.rid || '').trim();
     if (!xMiss) { dropped++; out.push(x); continue; }   // 上游真集优先：真集保留、救援行退场
-    out.push(Object.assign({}, r));
+    out.push(Object.assign({}, r, { rescued: tagOf(r), resc: 1 }));   // 老记档缺 resc 也就地补上
     applied++;
   }
   const have = new Set(out.map(x => Number(x.ep) || 0));
   let added = 0;
   for (const [epS, r] of Object.entries(m)) {
     const epN = Number(epS) || 0;
-    if (epN && !have.has(epN)) { out.push(Object.assign({}, r)); added++; }
+    if (epN && !have.has(epN)) { out.push(Object.assign({}, r, { rescued: tagOf(r), resc: 1 })); added++; }
   }
   if (added) out.sort(epCmp);
   return { list: out, applied: applied + added, dropped };
@@ -310,6 +321,10 @@ function rescueEp(source, albumId, book, ep, entry) {
   if (!rec || !Array.isArray(rec.list) || !rec.list.length) return { ok: false, error: '书不在缓存里' };
   const epN = Number(ep) || 0;
   if (!epN) return { ok: false, error: '集号无效' };
+  /* ★ v1.7.69：`rescued` 角标改成**只在跨专辑时**打（用户定稿：
+     「精确搜索的结果如果专辑号一样就正常显示，不一样的才显示一个补」）。
+     · 同专辑 → 这一集本来就是本书漏抓/截断丢的那一集，音频出处一致，正常显示即可；
+     · 跨专辑 → 播放的是别的专辑的音频（标题/时长/音质都可能不同），标「补」让人一眼看出。 */
   const e = {
     ep: epN,
     title: String(entry.title || ''),
@@ -317,7 +332,8 @@ function rescueEp(source, albumId, book, ep, entry) {
     duration: String(entry.duration || ''),
     source: String(entry.source || rec.source || 'kw'),
     albumId: String(entry.albumId || ''),
-    rescued: true,               // UI 据此显示「补」角标（同专辑补回也标，便于辨识）
+    rescued: false,
+    resc: 1,                     // 「这行是救援来的」永久标记（rescued 只管显不显示「补」）
   };
   if (!e.rid) return { ok: false, error: '候选没有 rid，不能救' };
   // ★ v1.7.20 跨书终审：候选专辑对不上且标题不沾书名 → 拒绝。
@@ -331,6 +347,9 @@ function rescueEp(source, albumId, book, ep, entry) {
   if (!albTrusted && !titleHitsBook(rec, e.title)) {
     return { ok: false, error: '候选是别的书（专辑不符且标题不沾书名），拒绝救援' };
   }
+  // ★ v1.7.69 角标口径：只有候选来自**别的专辑**（或压根没带专辑号的外源）才标「补」。
+  //   同专辑救回 = 本书自己漏抓的那一集，出处和别的集完全一样，正常显示。
+  e.rescued = !albTrusted;
   // ★ 先校验目标行确实是占位，再写记档 —— 否则被拒绝的救援也会污染 rec.rescued
   //  （实测翻车：对非占位行的救援返回失败，但记档已被覆盖成坏 rid，刷新后把真集顶掉）。
   const cur = rec.list.find(x => (Number(x.ep) || 0) === epN);
@@ -341,7 +360,7 @@ function rescueEp(source, albumId, book, ep, entry) {
   if (cur && !curMiss) return { ok: false, error: '这集上游本来就有，无需救援' };
   if (!rec.rescued || typeof rec.rescued !== 'object') rec.rescued = {};
   rec.rescued[epN] = { ep: e.ep, title: e.title, rid: e.rid, duration: e.duration,
-                       source: e.source, albumId: e.albumId, rescued: true };
+                       source: e.source, albumId: e.albumId, rescued: e.rescued, resc: 1 };
   const list = rec.list.slice();
   let patched = false;
   for (let i = 0; i < list.length; i++) {
@@ -551,7 +570,7 @@ function putFull(full) {
   }
   // ★ 救回的集重新铺回去（上游自己补了真集就丢弃）；sig/dsig 按「上游原样+占位」算，
   //   救援行不参与指纹 —— 上游重取的比对依旧稳定，救援也不会因刷新丢失。
-  const overlaid = applyRescued(rec.rescued, gapped.list);
+  const overlaid = applyRescued(rec.rescued, gapped.list, rec.albumId || full.albumId);
   const list = overlaid.list;
   // ★ v1.7.19 防降级补全（占位行保护管不到的场景）：上游截断连「集号」都不吐时，
   //   旧真集在新表里**整行缺席** —— v1.7.1 只保护「新表里存在的占位行」，缺席的真集
@@ -664,18 +683,78 @@ function findByAlbum(albumId) {
   return Object.values(load().books).find(r => String(r.albumId || '') === a) || null;
 }
 
+/**
+ * ★ v1.7.66 集号兜底：有些专辑标题是「书名+序号」直贴（「天命难违001」「火神002」），
+ *   epOf / 落雪都只认「第N集」，整本 ep=0 ⇒ /api/ab/episodes 过滤 ep>0 后
+ *   **一本集都不剩**（用户实测：搜出来的书点进去一集都没有，过几小时也一样，
+ *   因为这份 307 行全 0 的坏表已经 putFull 落进 ab_cache.json）。
+ *
+ *   只在「有效集号占比 < 50%」时才启用（正常专辑、带花絮的专辑一律不动），
+ *   用标题**尾部连续数字**补；且尾部数字必须覆盖 ≥60% 且基本唯一
+ *   （唯一率 <90% 说明是年份/水印之类的噪声，宁可不补也不编错集号）。
+ *   原地改 ep 字段，返回是否改动过。
+ */
+function fillEps(list) {
+  const arr = (list || []).filter(Boolean);
+  if (arr.length < 2) return 0;
+  const good = arr.filter(x => Number(x.ep) > 0).length;
+  if (good >= arr.length * 0.5) return 0;
+  const tails = [];
+  for (const x of arr) {
+    const m = String(x.title || '').match(/(\d{1,5})\s*$/);
+    x.__epTail = m ? (parseInt(m[1], 10) || 0) : 0;
+    if (x.__epTail > 0) tails.push(x.__epTail);
+  }
+  const drop = () => { for (const x of arr) delete x.__epTail; return 0; };
+  if (tails.length < arr.length * 0.6) return drop();
+  if (new Set(tails).size < tails.length * 0.9) return drop();
+  let n = 0;
+  for (const x of arr) {
+    if (!(Number(x.ep) > 0) && x.__epTail > 0) { x.ep = x.__epTail; n++; }
+    delete x.__epTail;
+  }
+  return n;
+}
+
 /** ④ 取整本：albumId 精确命中优先，否则退回查询词模糊匹配。stale 的也返回，由调用方决定回源 */
 function getFull(source, albumId, book, q) {
   const d = load();
-  let rec = albumId ? (d.books[keyOf(source, albumId, book)] || findByAlbum(albumId)) : null;
-  if (!rec || !Array.isArray(rec.list) || !rec.list.length) {
-    rec = search(q || book || albumId || '').find(r => Array.isArray(r.list) && r.list.length) || null;
-  }
+  const want = String(albumId || '').trim();
+  let rec = want ? (d.books[keyOf(source, want, book)] || findByAlbum(want)) : null;
+  if (rec && Array.isArray(rec.list) && rec.list.length) return rec;
+  // ★ v1.7.66：**指定了 albumId 就绝不用 q 顶别的书**。原来这里会 search(q) 回落，
+  //   实测点《盗墓笔记》(100348678) 却返回《北派盗墓笔记》(73429992) 的整本集表 ——
+  //   书对不上、集号对不上，设备还会按错书盖章。查不到就让调用方回源/走单页旁路。
+  if (want) return null;
+  rec = search(q || book || '').find(r => Array.isArray(r.list) && r.list.length) || null;
   return rec;
+}
+
+/** ★ v1.7.69 角标口径归一：把 rec.list 里救援行的 `rescued` 重算成「是否跨专辑」。
+ *  背景：v1.7.68 及以前的记档一律 rescued:true（同专辑救回也标「补」），
+ *  用户定稿是「专辑号一样就正常显示，不一样的才显示一个补」。
+ *  纯展示字段：不 touch、不 bump rev，读出口调用一次即可（历史缓存不用清库）。
+ *  返回被改写的行数。 */
+function retagRescued(rec) {
+  if (!rec) return 0;
+  const ra = String(rec.albumId || '').trim();
+  let n = 0;
+  for (const x of (rec.list || [])) {
+    if (!x || !(x.resc || x.rescued)) continue;
+    const rg = (rec.rescued && typeof rec.rescued === 'object') ? rec.rescued[Number(x.ep)] : null;
+    const ca = String((rg && rg.albumId) || x.albumId || '').trim();
+    const want = (ca && ra) ? (ca !== ra) : !!x.rescued;
+    if (!!x.rescued !== want) { x.rescued = want; n++; }
+  }
+  return n;
 }
 
 /** 集表视图（与 /api/ab/episodes 内部 full 的契约一致；url 由调用方现算，不落盘） */
 function asFull(rec) {
+  // ★ v1.7.66：视图出口统一补集号 —— 老的坏缓存（整本 ep=0）不必手动清库，
+  //   读出来就能恢复；ep 有效时不产生任何改动。
+  fillEps(rec.list);
+  retagRescued(rec);   // ★ v1.7.69：老记档的「补」角标按 albumId 归一（同专辑不标）
   return {
     key: rec.key, book: rec.book || '', narrator: rec.narrator || '',
     albumId: rec.albumId || '', source: rec.source || 'kw',
@@ -854,7 +933,7 @@ module.exports = {
   FILE, MAX_BOOKS, MAX_EPS, BAD_LIMIT, BAD_EP_KINDS, GAP_FILL_MAX,
   normQ, keyOf, sigOf, dsigOf, fillGaps,
   load, flush, _reset, once, findByAlbum,
-  putSearch, putFull, search, asBook, getFull, asFull, byKey, byTitle,
+  putSearch, putFull, search, asBook, getFull, asFull, byKey, byTitle, fillEps, retagRescued,
   rescueEp, applyRescued, rescueFromPlay, bookByRid, patchRescueMeta,
   hit, markRidPlay, markBookPlay, badEp, failBook, markRefresh,
   clear, stats,

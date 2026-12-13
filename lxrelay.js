@@ -50,6 +50,11 @@ const TIMEOUT = 12000;
  * （最坏 6s + 脚本源 2~3s ≈ 9s，还在 device 搜歌 15s 的预算内）。
  */
 const SEARCH_TIMEOUT = 6000;
+/**
+ * ★ v1.7.65：点歌快搜可外部指定超时（opt.timeoutMs），默认仍是 6000。
+ *   不动默认值 —— 有声书 abSearchRaw 的「q+有声/单播」补词趟也走这里，
+ *   一刀切改小会误伤整本枚举。只有 /api/search 的 source=all 点歌链显式传 3500。
+ */
 
 /**
  * lxserver 地址（P0 骨架独立：支持环境变量）。
@@ -193,7 +198,9 @@ async function search(opt) {
       + (page > 1 ? '&page=' + page : '');
     // ★ 全量模式上游要现算几千条，实测 9s 上下 ⇒ 超时放宽到 30s；
     //   普通 100 条搜索维持 6s 短超时（搜不出来赶紧回落脚本音源）。
-    const T = wantAll ? 30000 : SEARCH_TIMEOUT;
+    //   v1.7.65：点歌快搜链可传 timeoutMs（3500），把「等最慢源」的长尾掐掉。
+    const T = wantAll ? 30000
+      : (o.timeoutMs > 0 ? Math.min(Number(o.timeoutMs) || SEARCH_TIMEOUT, 30000) : SEARCH_TIMEOUT);
     const r = await fetch(u, { headers: h, signal: AbortSignal.timeout(T) });
     const txt = await r.text();
     let j = null;

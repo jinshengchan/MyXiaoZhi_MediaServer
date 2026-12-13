@@ -278,6 +278,82 @@ const PORT = pIdx > -1 ? parseInt(argv[pIdx + 1], 10) : 8099;
 //   认不准就不猜：两个候选分数贴近（<0.06）且不是同一本 ⇒ 放弃，
 //   宁可从第 1 集开始，也不要把人续播到**另一本书**上去（那比丢进度更糟）。
 //   关掉这层：`/v1/resume?…&fuzzy=0`。测试：`_tests/book-fuzzy.js`。
+// 1.7.65（2026-11-29）：**点歌快搜提速 + 在线书准集数 / 单页懒加载**（用户拍板：
+//   「优化搜索速度能有效解决问题，而不是延长搜索等待时间」「全做，一起做进 V1.7.65」）。
+//   ★ 先厘清用户指出的「前面说只用了酷我源、后面又说等所有源都搜完」并不矛盾 ——
+//     是**两条完全不同的链**：
+//     · 语音点歌 / 搜歌 → /api/search：source 缺省 **all**，设备端还硬编码 &source=all，
+//       LX_SRCS=['kw','wy','tx','kg','mg']，pool.mapLimit(5,30) **等齐 5 源**才返回。
+//     · 在线搜书 / 集表 → /api/ab/search、/api/ab/episodes：source 缺省 **kw 单源**，
+//       abSearchRaw 走全量枚举。两句话各说一条链，不是同一处逻辑改口。
+//   ① 点歌失效根因：设备端 /api/search 硬超时 4000ms，冷搜 n=100 实测 4.53s
+//      ⇒ 首播必失败；客户端断开后服务端照跑完并写 5min 缓存 ⇒ 第 2/3 次秒回，
+//      体感就是「重试点播两三次才播出来」。**设备端任何等待都不延长**。
+//   ② lxrelay.search 新增 opt.timeoutMs（默认仍 6000 不动 —— 有声书「q+有声/单播」
+//      补词趟也走这里，一刀切改小会误伤整本枚举），点歌快搜链显式传 3500 掐长尾。
+//   ③ lxSearchFast：5 源错峰 30ms 并发，**任意源出结果再聚合 350ms** 就把已到的源
+//      先返回，硬窗口 3200ms；后台等齐剩余源写 fastFullCache，并**同步覆盖外层
+//      cached() 的 cache** —— 否则外层把首响的部分结果缓存 5 分钟，全量永远没机会
+//      被读到。两级缓存 + inflight 单飞：并发同 key 只打一轮上游（防风控）。
+//      ★ 推 .14 后模拟测试发现「冷词 5 源都慢于 2s ⇒ 原 2000ms 窗口到点 0 条 ⇒
+//        回落慢脚本源，7 个全新冷词里 3 个仍撞穿 4s」。改成「等到第一条就早返」
+//        后才把首播拉回预算内（详见函数头注释）。
+//   ④ 大 n 首屏限量：n=100 实测 4.53s、n=40 2.73s、n=20 2.38s；source=all
+//      首页每源取 20（n 是耗时主杠杆），起播本来只用前几首，够用。
+//   ⑤ cached() 升级 Single-Flight + 可选 SWR：并发同 key 只跑一次 fn（原来两设备
+//      同时点同一首会各打一次上游）；/api/search 开 {swr:true}，TTL 到期先返旧值 +
+//      后台静默刷新，缓存不再有「到期那一瞬的冷搜」空窗。歌词 / 取链 / 榜单等
+//      不传 swr，行为不变。
+//   ⑥ 在线书「显示集数不准」：上游 /api/search 不带集数字段，b.count 只是**本次搜回来
+//      的条目数**（几百条截断后显示 200 集，遮天实际 3374 集）。新增 kwalbum.js
+//      直连酷我 stype=albuminfo&rn=1 探针拿 songnum（~120ms/本），并发 2 + 55ms
+//      间隔、6h 内存缓存；响应带 countExact=true，Web 区分「精确集数」与「≥N 集」。
+//      现场全覆盖修正见 ⑨。
+//   ⑦ 点开生书等 15~24s：原路径 lxSearchAll 全量枚举受 lxserver
+//      SEARCH_MAX_MS=15000 串行翻页预算拖累。新增单页懒加载旁路：只在「完全没有
+//      缓存记录」+ 纯数字 albumId + 非 fresh + kw/all 时，走 kwalbum.logicPage
+//      把设备端的**正序逻辑页**翻译成 1~2 个酷我**倒序物理页**（实测 albuminfo
+//      是倒序且前 8 条为宣传/感言花絮，网友方案 pn=page-1 的正序假设直接照搬会错），
+//      ~0.2~0.5s 返回 50 集。绝不 putFull 落盘（单页写成整本会污染永久缓存），
+//      失败自动回落原全量路径，功能零倒退。
+//   ⑧ Web 搜书首屏慢（用户 23:41「服务端 web 上搜书还是挺慢的」）：合并已作废的
+//      V1.7.63「三趟限量首搜」—— 把 abSearchRaw 的首趟从 'all:'+q（不带 limit，
+//      lxserver 串行翻页跑满 SEARCH_MAX_MS=15000，.14 冷搜实测 17.5~29s）改成
+//      ['书名 有声', '书名', '书名 单播'] 三趟并行各限量 100（1.7~7s）。
+//      63 当年被作废的两个代价（集数不准 / 点开慢）在 65 里已由 ⑥⑦ 根治，
+//      所以现在合并**不再有副作用**：集数由 rn=1 探针给精确值，点开走单页懒加载。
+//      仍是 3 次精确限量请求，不做全量翻页（风控红线）。日志改为「限量三趟」。
+//      另给回源 raw 叠一层**纯内存 5min TTL**（不落盘、不进 abcache、不影响续播）：
+//      62 起刻意不写「仅摘要」永久缓存，导致重复搜同一本新书每次都重跑三趟
+//      （热词 2~3s）；加缓存后复搜秒回，fresh=1 强制失效，空结果不缓存。
+//   ⑨ 集数「还是不准 / 遮天只有 5 集」（用户 23:58~00:03，判断「探针数据没用到
+//      集数显示上」完全正确）：点开书详情正常（episodes 用懒加载的 kp.total），
+//      但**搜索卡片的 count 从没被探针覆盖**。两处根因：
+//      · 回源分支只探 `books.slice(0,6)` 且 `!b.cached` ⇒ 日志实锤「遮天 → 43 本，
+//        仅补 3 本」，其余 40 本显示的是本次限量搜回条数（于是出现「5 集」）。
+//      · `cache:'disk'` 命中分支直接 `abcache.asBook()` 返回，count = 磁盘整本缓存
+//        list.length，而那是 lxserver 15s 预算截断的**历史残卷**（遮天 3325 vs
+//        真实 3374、凡人 2115 vs 2101），且从不带 countExact。
+//      修法：抽 abFillCounts()，让 disk / pinyin / 回源 / disk-fallback **四条返回
+//      路径都覆盖全部书**（上限 40 本，rn=1 单条元数据、6h 缓存、mapPolite 限流）；
+//      Web abCard 只在 countExact 时显示「N 集」，否则显示「≥N 集」，不再把限量
+//      条数当整本集数。rn=1 非搜索/翻页，不做批量扫描（风控红线）。
+//   ⑩ 推 .14 后「按歌手点歌首次秒回搜不到、换台设备再点就有了」（用户 00:17 实锤，
+//      判断「应该是产生缓存了才搜到」完全正确）：
+//      · 根因 A：`FAST_FIRST_MS` 定时到点**无条件 fire**，那一刻 5 源一个都没回 ⇒
+//        partial=[] ⇒ /api/search 返回空 ⇒ 设备端立刻播报「搜不到」；
+//      · 根因 B：后台 `Promise.all(jobs)` 等齐后写 fastFullCache，但覆盖外层 cache 的
+//        判据是 `cur.v.list.length < full.length` —— 首响为空时 `hasList` 让
+//        refreshCached 把 v 写成 undefined ⇒ 判据永远不成立 ⇒ 外层 5 分钟空账，
+//        只有 fastFullCache 有全量，于是**第二次请求才命中**。
+//      修法：软窗口到点若 0 条**不放行**，继续等剩余源（它们马上因单源超时 settle），
+//      首响仍空则同步等到全量再返回；绝对上限 3800ms 兜底；后台补齐**无条件**
+//      覆盖外层缓存（延后一轮避开 refreshCached 抢写）；新增 [fast] 诊断日志。
+//      ★ 设备端 4000ms 一字未改：不是延长等待，是把「空」变成「有结果」。
+//   ⚠ kwalbum 直连 search.kuwo.cn 是**新增的上游通道**：每本书只发 1~2 次精确
+//      单页请求，不做批量扫描/全量翻页（风控红线）；若容器网络不通或不想直连，
+//      探针失败会静默跳过、懒加载旁路自动回落，原有链路完全不受影响。
+//   回归：_tests/fast-search-1765.js 离线 10 项 / 联网 16 项（遮天 53327518）。
 // 1.7.62（2026-11-29）：**播放记录统一折叠 + 音乐来源误标纠正**（用户拍板：
 //   「统一和 R1 一样折叠，不要每个设备都改一次」）。
 //   现象：ldyb5 / AlphaPi 的播放记录同一集/同一首每次上报都**新增一行**（只有
@@ -300,7 +376,7 @@ const PORT = pIdx > -1 ? parseInt(argv[pIdx + 1], 10) : 8099;
 //   · srcFromUrl 书名兜底从「双向包含」收紧为**全等**（歌名包含书名的误判源头）。
 //   · /v1/pos：kind=song 时把误标的 online_program / local_program 纠正成对应的
 //     *_music —— kind 是设备解析歌单时的语义真值，行标签跟着 kind 走。
-const MS_VER = '1.7.62';
+const MS_VER = '1.7.71';
 
 // 1.7.39（2026-11-18）：**修「播放记录在几集之间来回跳」**
 //   现象：R1 在听「遮天 第4集」，播放记录却每 14 秒来回刷「第1集」和「第4集」两条，
@@ -421,6 +497,7 @@ const radioproxy = require('./radioproxy');
 const local = require('./local');
 const ablocal = require('./ablocal');   // ★ v1.2.0：NAS 本地有声书库（书名/合集/集，扫挂载目录）
 const abcache = require('./abookcache'); // ★ v1.6.9：在线书目永久缓存（多设备共享，无 TTL）
+const kwalbum = require('./kwalbum');   // ★ v1.7.65：酷我 albuminfo 直连（rn=1 准集数 / 单页懒加载）
 const pinyin = require('./pinyin');     // ★ v1.7.30：ASR 同音字纠偏（拼音模糊搜索引擎）
 
 /**
@@ -1088,13 +1165,42 @@ function qualityChain(want, defq, best) {
  * ★ 必要性：上游接口偶发返回空（限流/抖动），若把空结果缓存起来，
  *   一次抖动会被固化成整整一个 ttl 的「查不到」。实测歌词接口就会偶发空。
  */
-async function cached(key, fn, ttl = 600000, skipIf = null) {
+async function cached(key, fn, ttl = 600000, skipIf = null, opts = null) {
   const hit = cache.get(key);
-  if (hit && Date.now() - hit.t < ttl) return hit.v;
-  const v = await fn();
-  if (skipIf && skipIf(v)) return v;
-  cache.set(key, { t: Date.now(), v });
-  return v;
+  const now = Date.now();
+  // ★ v1.7.65 Single-Flight：并发同 key 只跑一次 fn（原来两设备同时点同一首会各打一次上游）。
+  if (hit && hit.p) return hit.p;
+  if (hit && now - hit.t < ttl) return hit.v;                 // 新鲜命中
+  // ★ v1.7.65 可选 SWR：过期但手里有旧值 ⇒ 立刻返旧值，后台静默刷新。
+  //   用户永远撞不到「TTL 到期那一瞬的冷搜」，这是「重试点播才播」的根治。
+  //   只对显式传 { swr:true } 的调用开（歌词 / 取链 / 榜单等仍需新鲜值）。
+  const hasOld = hit && hit.v !== undefined && !(skipIf && skipIf(hit.v));
+  if (opts && opts.swr && hasOld) {
+    refreshCached(key, fn, skipIf, hit).catch(() => {});
+    return hit.v;
+  }
+  return refreshCached(key, fn, skipIf, hit);
+}
+function refreshCached(key, fn, skipIf, prev) {
+  const p = (async () => {
+    try {
+      const v = await fn();
+      // 空结果（上游抖动）不写新值，且绝不覆盖 SWR 旧值 —— 保留旧账供下次兜底。
+      if (skipIf && skipIf(v)) {
+        cache.set(key, { t: prev ? prev.t : 0, v: prev ? prev.v : undefined });
+        return v;
+      }
+      cache.set(key, { t: Date.now(), v });
+      return v;
+    } catch (e) {
+      // 失败绝不能把 inflight 占位留在缓存里（否则这个 key 永久卡死），旧值保留。
+      const cur = cache.get(key);
+      if (cur && cur.p === p) cache.set(key, { t: prev ? prev.t : 0, v: prev ? prev.v : undefined });
+      throw e;
+    }
+  })();
+  cache.set(key, { t: prev ? prev.t : 0, v: prev ? prev.v : undefined, p });
+  return p;
 }
 const hasList = v => !v || !v.list || !v.list.length;
 /** 取一个直链 + 验证是真音频 + 缓存（空结果不缓存，见 cached 的 skipIf） */
@@ -1752,8 +1858,19 @@ async function apBookItems(q, ep, n, resume, ss) {
     }
     return { err: '没找到这本书：' + key };
   }
-  const b = bs.books[0];
+  let b = bs.books[0];
   const from = want || (resume && resume.ep) || 1;
+  /* ★ v1.7.68：同名书可能是**分季 / 分专辑**（实测《都市极品医神》三张专辑 600 / 10187 / 2490 集），
+     搜索结果第一本装不下「第 9000 集」时，按第一本取必然「集表拉不到」。
+     这里只用搜索结果里已有的 count（abFillCounts 探针给的精确集数）换一本装得下的，不额外打上游。 */
+  if (from > 1 && Number(b.count) > 0 && Number(b.count) < from) {
+    const alt = bs.books.find(x => Number(x.count) > 0 && Number(x.count) >= from && x.albumId);
+    if (alt) {
+      console.log('[ap] 「' + key + '」第' + from + '集：' + b.book + ' 只有 ' + b.count
+        + ' 集 ⇒ 换 ' + alt.book + '（' + alt.albumId + '，' + alt.count + ' 集）');
+      b = alt;
+    }
+  }
   const d = await apSelfJson('/api/ab/episodes?q=' + encodeURIComponent(b.book)
     + '&albumId=' + encodeURIComponent(b.albumId || '')
     + '&source=' + encodeURIComponent(b.source || 'kw')
@@ -3411,6 +3528,186 @@ async function lxSearchAll(q, n, srcParam, page) {
   return out;
 }
 
+/* ==================================================================
+ * ★ v1.7.65 点歌快搜（仅 /api/search 的 source=all 分支用）
+ *
+ * 起因（用户实测「重试点播两三次才播」）：设备端 /api/search 硬超时 4000ms，
+ * 而 lxSearchAll 用 pool.mapLimit **等齐 5 源** 才返回，冷搜实测 4.53s(n=100)
+ * ⇒ 首播必失败；客户端断开后服务端照跑完并写 5min 缓存 ⇒ 第 2/3 次秒回。
+ *
+ * 解法（不延长设备端任何等待）：
+ *  ① 单源超时 6000 → 3500（掐掉 6s 长尾；有声书全量枚举不走这里，不受影响）
+ *  ② 快源早返：5 源并发、错峰 30ms，**任意源出结果后再聚合 350ms** 就把已到的
+ *     源先返回，硬窗口 3200ms —— 正常首响 ~1.2~2.4s，稳进 4s 预算
+ *  ③ 单源首屏条数 40→20：n 是耗时主杠杆（100→4.53s / 40→2.73s / 20→2.38s）；
+ *     设备起播只用前几首，20/源 × 5 源 = 100 条足够
+ *  ④ 后台等齐剩余源 → 写 fastFullCache，下一请求直接拿全量（<1ms）
+ *  ⑤ 两级缓存 + inflight 单飞：并发同 key 只打一轮上游，防风控
+ *  ⑥ SWR：TTL 到期先返旧值 + 后台刷新，缓存永不出现空窗
+ *
+ * ★ 推 .14 后模拟测试加固：7 个全新冷词里 3 个仍撞穿 4s —— 冷词在 lxserver 上
+ *   5 源都慢于 2s，原 2000ms 窗口到点时一条都没有 ⇒ 回落慢脚本源。现在把首响
+ *   从「等够 40 条」改成「等到第一条」，并给冷源 3200ms 机会，冷词也能进预算。
+ *
+ * 与 lxSearchAll 完全隔离：abSearchRaw / wantKind=program / 单源请求仍走原逻辑。
+ * ================================================================== */
+const FAST_FIRST_MS    = 3200;   // 首响硬窗口（设备预算 4s，留 800ms 给网络/取链）
+const FAST_MIN_ROWS    = 20;     // （保留给注释/日志口径）单源首屏条数
+const FAST_PER_SRC_MS  = 3500;   // 单源超时（不再掐掉 2.5~3.5s 的慢源）
+const FAST_HEAD_N      = 20;     // 每源首屏条数上限（n 是耗时主杠杆：100→4.53s / 40→2.73s / 20→2.38s）
+const FAST_MIN_WAIT_MS = 350;    // 第一条结果到达后的聚合窗口，让其它源汇入
+// ★★ v1.7.65 加固（.14 实测「按歌手点歌首次秒回搜不到、换台设备再点就有了」）：
+//   原实现 3200ms 硬窗口到点**无条件 fire**，那一刻若 5 源一个都没回来 ⇒ partial=[]
+//   ⇒ /api/search 返回空 ⇒ 设备端「搜不到」；后台随后等齐写 full，第二次才命中。
+//   现在软窗口到点若仍 0 条就**继续等剩余源**（它们马上会因单源超时 settle），
+//   由 .finally 的 done>=srcs.length 自然收口；绝对上限 3800ms 兜底。
+//   设备端 4000ms 一字未改 —— 不是延长等待，是把「空」变成「有结果」。
+const FAST_HARD_LIMIT_MS = 3800;   // 绝对上限（< 设备 4000ms，留 200ms 给本机 HTTP/JSON）
+const FAST_LOG = process.env.FAST_LOG !== '0';  // 只在「空首响/绝对上限」时打一行，便于现场定位
+const FAST_TTL         = 300000;  // 与 /api/search 原缓存一致（5min）
+const fastFullCache    = new Map();   // key -> { t, list }  后台等齐后的全量
+const fastPartialCache = new Map();   // key -> { t, list }  首响的部分结果
+const fastInflight     = new Map();   // key -> Promise      单飞
+// ★ 这里**不做** SWR：外层 /api/search 的 cached(...,{swr:true}) 已经负责
+//   「过期先返旧值 + 后台刷新」。两层 SWR 会互相保活 ⇒ 永远不回源。
+
+/** 与 lxSearchAll 同口径的单源结果映射（含 siPut：起播取链必须认得 rid） */
+function lxFastRows(r, src) {
+  const out = [];
+  const list = (r && Array.isArray(r.list)) ? r.list : [];
+  for (const it of list) {
+    const rid = String(it.songmid || '');
+    if (!rid) continue;
+    siPut(src, rid, it);
+    out.push({
+      rid, source: src,
+      title: String(it.name || ''), artist: String(it.singer || ''),
+      album: String(it.albumName || ''), albumId: String(it.albumId || ''),
+      duration: String(it.interval || ''), img: String(it.img || ''),
+      via: 'lx', types: it._types || null,
+      kind: detectKind(String(it.name || ''), String(it.albumName || ''), String(it.singer || '')),
+      ep: detectEp(String(it.name || '')),
+    });
+  }
+  return out;
+}
+
+/** 把已到达的源按 src 顺序汇总（未到的源为 null，自然跳过） */
+function lxFastCollect(rs, srcs) {
+  const out = [];
+  for (let i = 0; i < srcs.length; i++) out.push(...lxFastRows(rs[i], srcs[i]));
+  return out;
+}
+
+async function lxSearchFastRun(key, q, lim, srcs) {
+  const t0 = Date.now();
+  const rs = new Array(srcs.length).fill(null);
+  let done = 0, decided = false, minWaitTimer = null;
+  let softTimer = null, hardTimer = null;
+  let earlyResolve;
+  const earlyP = new Promise(res => { earlyResolve = res; });
+  const fire = (why) => {
+    if (decided) return;
+    decided = true;
+    if (softTimer) clearTimeout(softTimer);
+    if (hardTimer) clearTimeout(hardTimer);
+    if (minWaitTimer) clearTimeout(minWaitTimer);
+    // ★ 诊断：只在「空首响 / 绝对上限 / 5 源全到」这类边界打一行，正常早返不刷屏
+    const got = lxFastCollect(rs, srcs).length;
+    if (FAST_LOG && (!got || why === 'hard' || why === 'all'))
+      console.log('[fast] ' + q + ' 首响(' + why + ') ' + got + ' 条/'
+        + done + '源 ' + (Date.now() - t0) + 'ms');
+    earlyResolve();
+  };
+  // 软窗口：到点**只有拿到结果才放行**；空手就继续等剩余源（它们最多再跑几百 ms
+  // 就会因单源超时 settle），由 .finally 的 done>=srcs.length 自然收口。
+  softTimer = setTimeout(() => {
+    if (!decided && lxFastCollect(rs, srcs).length) fire('soft');
+  }, FAST_FIRST_MS);
+  hardTimer = setTimeout(() => fire('hard'), FAST_HARD_LIMIT_MS);  // 绝对兜底
+
+  const jobs = srcs.map((s, i) => new Promise(res => {
+    // 错峰 30ms：五个请求别同一毫秒糊到落雪脸上（与 pool.mapLimit(5,30) 同口径）
+    setTimeout(() => {
+      lxrelay.search({ source: s, name: q, limit: lim, page: 1,
+                       timeoutMs: FAST_PER_SRC_MS })
+        .then(r => { rs[i] = r; })
+        .catch(() => { rs[i] = null; })
+        .finally(() => {
+          done++;
+          let cnt = 0;
+          for (const r of rs) if (r && Array.isArray(r.list)) cnt += r.list.length;
+          // ★ 任意源出结果即准备早返，再聚合 FAST_MIN_WAIT_MS 让其它源汇入；
+          //   5 源全到则立即返回（不等聚合），空手由 soft/hard 窗口兜底。
+          //   门槛从「够 20 条」降到「至少 1 条」：冷门歌手单源只回几条也能起播。
+          if (!decided) {
+            if (done >= srcs.length) fire('all');
+            else if (cnt > 0 && !minWaitTimer) {
+              minWaitTimer = setTimeout(() => fire('early'), FAST_MIN_WAIT_MS);
+            }
+          }
+          res();
+        });
+    }, i * 30);
+  }));
+
+  await earlyP;
+  // ★★ 首响仍空手：不把「空」交给设备端（那就是「秒回搜不到」）。剩余源最多
+  //    再跑几百 ms 就会因单源超时 settle，同步等它们跑完再 collect 一次 —— 总时长
+  //    仍受 hard 上限约束（≤3800ms），设备端 4000ms 一字未改。
+  if (!lxFastCollect(rs, srcs).length && done < srcs.length) {
+    await Promise.race([
+      Promise.all(jobs),
+      new Promise(r => setTimeout(r, Math.max(50, FAST_HARD_LIMIT_MS - (Date.now() - t0)))),
+    ]);
+  }
+  const partial = lxFastCollect(rs, srcs);
+  if (partial.length) fastPartialCache.set(key, { t: Date.now(), list: partial });
+
+  // 后台补齐：剩余源跑完后写全量；不阻塞本次响应。
+  // ★★ 必须**无条件**覆盖外层 cached() 的 cache（原判据 cur.v.list.length 在首响
+  //    为空时 cur.v 根本是 undefined ⇒ 永不覆盖 ⇒ 外层 5 分钟空账，只有 fastFullCache
+  //    有全量，这正是「产生缓存了才搜到」）。只覆盖「比外层现有更长」的值，
+  //    绝不把已有的更长全量退回去。
+  //    ★ 延后一轮再写：本函数 return 之后，外层 cached() 的 refreshCached() 才把
+  //      首响值写进 cache，同一批微任务里抢写会被它盖回去。
+  Promise.all(jobs).then(() => {
+    const full = lxFastCollect(rs, srcs);
+    if (full.length) {
+      const t = Date.now();
+      fastFullCache.set(key, { t, list: full });
+      fastPartialCache.delete(key);
+      setTimeout(() => {
+        const cur = cache.get(key);
+        const curLen = (cur && cur.v && Array.isArray(cur.v.list)) ? cur.v.list.length : 0;
+        if (full.length > curLen) {
+          cache.set(key, { t: Date.now(), v: { list: full, errors: [] } });
+          if (FAST_LOG) console.log('[fast] ' + q + ' 补齐覆盖外层 ' + curLen + '→' + full.length
+            + ' 条 ' + (Date.now() - t0) + 'ms');
+        }
+      }, 0);
+    }
+  }).catch(() => {});
+
+  return partial;
+}
+
+/** 点歌快搜入口：两级缓存 + SWR + 单飞 */
+async function lxSearchFast(key, q, lim, srcs) {
+  const now = Date.now();
+  const full = fastFullCache.get(key);
+  if (full && now - full.t < FAST_TTL) return full.list;
+  if (fastInflight.has(key)) return fastInflight.get(key);
+
+  const part = fastPartialCache.get(key);
+  if (part && now - part.t < FAST_TTL) return part.list;   // 后台补齐中，先给部分结果
+
+  const p = lxSearchFastRun(key, q, lim, srcs);
+  fastInflight.set(key, p);
+  try { return await p; }
+  finally { fastInflight.delete(key); }
+}
+
 // ---------------------------------------------------------------- 有声书（/api/ab/*）专用（2026-10-31）
 
 /**
@@ -3481,9 +3778,18 @@ async function abSearchRaw(q, src, n) {
   //   带上类型词再搜就整本整本地出来了（「凡人修仙传 单播」⇒ 15 集）。
   //   q 本身带类型词就不补，省两趟；补搜并行跑。
   const TYPE_WORDS = /有声|单播|听书|评书|评弹|相声|广播剧|声音剧/;
-  // ★ 第一趟走**全量**（n='all'，不带 limit → lxserver 一次吐整本）：
-  //   凡人修仙传这种 2000+ 集的书，钳 100 根本枚举不完。补词趟仍钳 100（并行，不拖时长）。
-  const tries = TYPE_WORDS.test(q) ? ['all:' + q] : ['all:' + q, q + ' 有声', q + ' 单播'];
+  // ★★ v1.7.65 搜书首屏提速（合并自已作废的 V1.7.63；用户 23:41 反馈「Web 上搜书还是挺慢」）：
+  //   根因：62 的首趟 'all:'+q **不带 limit** ⇒ lxserver 连续串行翻页、跑满
+  //   SEARCH_MAX_MS=15000 预算（.14 冷搜实测 17.5~29s），Web 搜书页要干等这么久。
+  //   63 曾改成「三趟全限量」把 20s → 1.7~7s，但当时的两个代价被用户拍板作废：
+  //     ① 集数不准（限量 100 ⇒ 显示 100/200 集）  ② 点开集表仍 15~24s
+  //   **65 里这两个代价都已根治**，所以现在合并限量首搜不再有副作用：
+  //     ① → /api/ab/search 用 kwalbum rn=1 探针补 count/countExact（遮天 3374 集）
+  //     ② → /api/ab/episodes 用 kwalbum.logicPage 单页懒加载（36s → 0.16s）
+  //   仍是「只对上游发 3 次精确限量请求」，不做全量翻页/批量扫描（风控红线）。
+  //   顺序：'书名 有声' 相关度最高（实测《遮天》限量 100 命中 81 条目标专辑，
+  //   裸搜仅 30 条且被噪声压住），裸搜次之，'书名 单播' 补不同演播版本。
+  const tries = TYPE_WORDS.test(q) ? [q] : [q + ' 有声', q, q + ' 单播'];
   const merged = [];
   const seen = new Set();
   const push = (x) => {
@@ -3492,14 +3798,42 @@ async function abSearchRaw(q, src, n) {
     seen.add(k);
     merged.push(x);
   };
-  const rs = await Promise.all(tries.map(t => {
-    if (t.startsWith('all:')) return lxSearchAll(t.slice(4), 'all', src).catch(() => []);
-    return lxSearchAll(t, n, src).catch(() => []);
-  }));
+  const rs = await Promise.all(tries.map(t => lxSearchAll(t, n, src).catch(() => [])));
   for (const lx of rs) {
     for (const x of lx || []) push(x);
   }
   return merged;
+}
+
+/**
+ * ★ v1.7.65：给 /api/ab/search 的 books[] **统一**补精确总集数。
+ *  用户 23:58「搜出来集数还是不准，不知道是不是之前的缓存问题」—— 确实是缓存：
+ *  搜已缓存的书走 `cache:'disk'` 分支，直接返回 abcache.asBook()，count 是磁盘
+ *  整本缓存的 list.length，而那份缓存是当年 lxserver SEARCH_MAX_MS=15000 预算下
+ *  截断拉下来的**残卷**（遮天 3325 vs 真实 3374、凡人 2115 vs 2101），且这条
+ *  分支**从没经过 rn=1 探针** ⇒ 页面永远显示旧残卷集数，countExact 从不出现。
+ *  回源分支又用 `books.slice(0,6)` + `!b.cached` 只探前 6 本，实测「遮天 → 43 本，
+ *  仅补 3 本」⇒ 其余 40 本显示的是**本次限量搜回的条数**（用户看到「遮天只有 5 集」）。
+ *  现在所有返回路径都过这一层，且**覆盖全部返回书**（上限 40 本）：
+ *   · 纯数字 albumId ⇒ kwalbum rn=1 探针（6h 缓存 + mapPolite(2,55) 限流）
+ *   · 探到准数 ⇒ 覆盖 count + countExact=true（Web 据此显示「N 集」）
+ *   · 探不到 ⇒ 保留原值，Web 显示「≥N 集」，不再把限量条数当整本集数
+ *  rn=1 是单条元数据查询（~120ms/本），非搜索/翻页；只在用户主动搜书时触发，
+ *  6h 内同书不重打，不做批量扫描（风控红线）。
+ */
+async function abFillCounts(books) {
+  const targets = (books || []).slice(0, 40).filter(b =>
+    b && /^\d+$/.test(String(b.albumId || '').trim()));
+  if (!targets.length) return books;
+  await kwalbum.mapPolite(targets, 2, 55, async b => {
+    const m = await kwalbum.probe(b.albumId);
+    if (m && m.total > 0) {
+      b.count = m.total;
+      b.countExact = true;
+      if (!b.narrator && m.narrator) b.narrator = m.narrator;
+    }
+  });
+  return books;
 }
 
 /**
@@ -3517,9 +3851,13 @@ const RESCUE_FAIL = new Map();
 //   Range/seek 会把同一个 /r/、/m/ 地址反复请求，120s 内只记一条。
 const HIST_SEEN = new Map();
 
-async function abRescueEp(full, ep, src) {
+async function abRescueEp(full, ep, src, opt) {
   const book = String(full.book || '').trim();
   if (!book || !ep) return null;
+  /* ★ v1.7.66：fast 模式给「顺序集号校准」用 —— 只跑两趟限量精确词，
+     绝不进 19s 全量兜底（实测火神点第 50 集因为兜底白等 27s，而这类
+     「第十章 xx08」标题本来就没有全局集号，全量也搜不出来）。 */
+  const fast = !!(opt && opt.fast);
   const epPat = new RegExp('第\\s*' + ep + '\\s*集|[（(]\\s*' + ep + '\\s*[)）]|(^|\\D)' + ep + '\\s*集');
   const bn = book.replace(/\s+/g, '');
   const abOk = (alb, title) => {
@@ -3543,12 +3881,17 @@ async function abRescueEp(full, ep, src) {
   //   带「| 多人社 | …」专辑段，剥头段再试）→ 裸集号兜底。
   const narrator = String(full.narrator || '').trim();
   const shortBook = book.split(/[|｜]/)[0].trim() || book;
-  const tries = [
-    ...(narrator ? [narrator + ' ' + book + ' 第' + ep + '集'] : []),
-    book + ' 第' + ep + '集',
-    ...(shortBook !== book ? [shortBook + ' 第' + ep + '集'] : []),
-    shortBook + ' ' + ep,
-  ];
+  const tries = fast
+    ? [
+        shortBook + ' 第' + ep + '集',
+        ...(narrator ? [narrator + ' ' + shortBook + ' 第' + ep + '集'] : []),
+      ]
+    : [
+        ...(narrator ? [narrator + ' ' + book + ' 第' + ep + '集'] : []),
+        book + ' 第' + ep + '集',
+        ...(shortBook !== book ? [shortBook + ' 第' + ep + '集'] : []),
+        shortBook + ' ' + ep,
+      ];
   const seen = new Set();
   const cands = [];
   // 收一趟搜索结果里能对上集号 + 专辑沾书名的候选（快搜/兜底共用）
@@ -3573,7 +3916,7 @@ async function abRescueEp(full, ep, src) {
     collect(await lxSearchAll(t, LIM_FAST, src).catch(() => []));
     if (cands.length) break;                       // 快搜有货就不跑下一趟（省限流预算）
   }
-  if (!cands.length) {
+  if (!cands.length && !fast) {
     collect(await lxSearchAll(book + ' 第' + ep + '集', 'all', src).catch(() => []));
   }
   if (!cands.length) return null;
@@ -3950,6 +4293,9 @@ const server = http.createServer(async (req, res) => {
       const srcParam = (u.searchParams.get('source') || 'all').trim();
       const wantKind = (u.searchParams.get('kind') || '').trim();  // 'program' = 只要有声书/节目（Web 有声书类目）
       const key = 's:' + srcParam + ':' + q + ':' + n + ':' + page + ':' + wantKind;
+      // ★ v1.7.65：设备端点歌（source=all）走快搜 —— 冷搜 4.53s 撞穿 4s 预算
+      //   是「重试点播才播」的根因。其它链路（有声书 program / 单源 / 翻页）不变。
+      const fastPath = (page <= 1 && srcParam === 'all');
       const out = await cached(key, async () => {
         /**
          * ★★ 主走落雪（2026-10-18）：搜索与取链**同源** ⇒ 列表里出现的歌
@@ -3958,14 +4304,28 @@ const server = http.createServer(async (req, res) => {
          *    ★ 落雪的搜索不认 page（实测 page=2 还是第一页）⇒ 翻页直接走脚本源。
          */
         if (page <= 1) {
-          const lx = await lxSearchAll(q, n, srcParam);
+          // 大 n 首屏限量：n=100 实测 4.53s、n=40 2.73s、n=20 2.38s。设备端 onlineMax
+          // 默认 300（这里已截到 100），实际起播只用前几首，20/源 × 5 源足够。
+          // 后台补齐等的是「还没回来的源」，不是更多条数；下一请求命中
+          // fastFullCache 拿到 5 源齐全的那份（仍不额外打上游）。
+          const headLim = Math.min(n, FAST_HEAD_N);
+          const lx = fastPath
+            ? await lxSearchFast(key, q, headLim, LX_SRCS)
+            : await lxSearchAll(q, n, srcParam);
           if (lx.length) return { list: lx, errors: [] };
+          // ★★ v1.7.65 加固：fastPath 首响空手时**绝不回落脚本源**。
+          //   S.searchAll 实测 4~5s ⇒ 必然撞穿设备 4s 预算，而且它那份 200 条
+          //   会被 cached() 写进 5min 缓存 ⇒ 第二次秒回 200 条，正是用户看到的
+          //   「产生缓存了才搜到」。现在返回空（hasList 保证不写空账），后台
+          //   lxSearchFastRun 等齐 5 源后无条件把 full 写进 cache / fastFullCache，
+          //   重试即命中落雪同源的全量。单源 / 翻页 / 有声书链路仍照旧回落。
+          if (fastPath) return { list: [], errors: [] };
         }
         if (srcParam === 'all') return S.searchAll(q, n, page);
         const only = srcParam.split(',').map(s => s.trim()).filter(Boolean);
         if (only.length === 1) return { list: await S.search(only[0], q, n, page), errors: [] };
         return S.searchAll(q, n, page, only);
-      }, 300000, hasList);
+      }, 300000, hasList, { swr: fastPath });
       /* ★ 三修：把「长期取不到链」的音源（实测 mg / kg）排到后面 —— 用户翻列表时
          先看到点得响的那批；顺便给它们打上 weak 标记，页面可提示「此源可能播不了」。
          取链失败时另有跨源兜底（resolveUrl 里改搜 kw 顶替），两道保险。 */
@@ -4087,10 +4447,21 @@ const server = http.createServer(async (req, res) => {
     if (p === '/index.json') {
       const F = mediaFlags();
       const n = clampN(u.searchParams.get('n'), 100);
+      /* ★★ v1.7.71：light=1 —— 给 R1 设备端的**按需曲库**入口。
+         NAS 上有几万首歌时，原来的 /index.json 一次把整份本地曲目塞进 tracks，
+         几 MB 起步，设备端 4MB / 10s 上限直接拉不动（用户：几万首载入失败）。
+         light 模式只回「在线池 + 电台 + 真实 localCount」，本地曲目**一条都不吐**：
+           · localCount   = 服务端本地真实计数（local.count()，只 walk 不解析标签）
+           · localPageApi = 本地分页/搜索接口相对路径（/api/lib/local?q=&page=&size=）
+           · light = 1     = 设备据此知道「本地段要现拉，不在 tracks 里」
+         不带 light 参数 = 老行为一字不改（老设备 / 网页索引照旧整表）。 */
+      const light = u.searchParams.get('light') === '1';
       // 关掉的部分**连拉都不拉**（本地关了就不扫目录，省一次几千个文件的 stat）
-      const [locals, poolList] = await Promise.all([
-        F.local ? local.list().catch(() => []) : [],
+      // light 模式连 local.list() 都不调：几万首要 walk + 解析标签，计数用 count() 就够。
+      const [locals, poolList, localCount] = await Promise.all([
+        (F.local && !light) ? local.list().catch(() => []) : [],
         F.online ? pool.get(n, false) : [],
+        F.local ? Promise.resolve().then(() => local.count()).catch(() => 0) : Promise.resolve(0),
       ]);
       const self = selfBase(req);
       const enc = f => String(f).split('/').map(encodeURIComponent).join('/');
@@ -4119,9 +4490,12 @@ const server = http.createServer(async (req, res) => {
         audioFormat: AP ? 'wav/pcm_u8/24000/1' : 'source',
         updatedAt: new Date().toISOString(),
         onlineFrom: tracks.length,
-        localCount: tracks.length,
+        // v1.7.71 ★：light 模式下 localCount 是**服务端真实计数**（不是 tracks 段长度）；
+        //   老行为保持 localCount = 本地段长度（tracks.length）。
+        localCount: light ? localCount : tracks.length,
         onlineCount: online.length,
         radioCount: F.radio ? local.radios().length : 0,
+        ...(light ? { light: 1, localPageApi: '/api/lib/local' } : {}),
         tracks: tracks.concat(online),
         // 电台地址：默认**直连源站**（见 RADIO_PROXY 的注释）；
         // 只有显式 RADIO_PROXY=1 才改写成 /radio/<b64> 走本机代理。
@@ -5153,11 +5527,24 @@ const server = http.createServer(async (req, res) => {
          onerror 一隐藏就看不出问题）。这里跟集表一样补成 NAS 绝对地址。 */
       const self = selfBase(req);
       const ab = c => (c && c.charAt(0) === '/' ? self + c : c);
-      for (const b of (r.books || [])) {
+      /* ★ v1.7.70：本地节目按需分页 —— 只在**显式带 page** 时才切片；
+         设备只读 ?q= 拿全量匹配（它在设备端做模糊打分挑书），行为一字未改。
+         q 过滤 server 端 ablocal.books() 早就做了，这里只补切片 + 绝对封面。 */
+      const paged = u.searchParams.get('page') != null;
+      const size = Math.min(500, Math.max(1, parseInt(u.searchParams.get('size'), 10) || 100));
+      const all = r.books || [];
+      const total = all.length;
+      const np = Math.max(1, Math.ceil(total / size));
+      let page = Math.max(1, parseInt(u.searchParams.get('page'), 10) || 1);
+      page = Math.min(page, np);
+      const shown = paged ? all.slice((page - 1) * size, page * size) : all;
+      for (const b of shown) {
         b.cover = ab(b.cover);
         for (const sb of (b.subs || [])) sb.cover = ab(sb.cover);
       }
-      return send(res, r);
+      const out = Object.assign({}, r, { books: shown });
+      if (paged) Object.assign(out, { page, size, hasMore: page < np });
+      return send(res, out);
     }
     if (p === '/api/abl/eps') {
       if (!mediaFlags().abLocal) return send(res, { off: true, error: '本地有声书库已关闭', episodes: [], total: 0 });
@@ -5259,6 +5646,7 @@ const server = http.createServer(async (req, res) => {
               console.log('[pinyin] 越过错误缓存纠偏：' + q + ' → ' + fz[0].book
                 + '(≈' + fz[0].pyScore + '，原 disk 命中 ' + hitBooks[0].book + ')');
               for (const r of hitBooks) abcache.hit(r.key);
+              await abFillCounts(fz);
               return send(res, { books: fz, cache: 'pinyin', fuzzy: true,
                 hint: '拼音猜测（覆盖缓存部分命中）：' + fz[0].pyHint, ttl: null });
             }
@@ -5266,7 +5654,9 @@ const server = http.createServer(async (req, res) => {
         }
         if (hitBooks.length) {
           for (const r of hitBooks) abcache.hit(r.key);
-          return send(res, { books: hitBooks.map(abcache.asBook), cache: 'disk', ttl: null });
+          const out = hitBooks.map(r => abcache.asBook(r));
+          await abFillCounts(out);          // ★ v1.7.65：disk 分支以前完全绕过探针 ⇒ 旧残卷集数
+          return send(res, { books: out, cache: 'disk', ttl: null });
         }
         // ★ v1.7.30：精确未命中 → 拼音模糊（本地库 → 缓存）。这里必须**早于在线回源**：
         //   ASR 把「仙逆」听成「写你」，回源搜「写你」只会得到《让你写卖鱼佬…》那本错书，
@@ -5276,14 +5666,24 @@ const server = http.createServer(async (req, res) => {
           if (fz.length) {
             console.log('[pinyin] 搜书纠偏：' + q + ' → ' + fz.slice(0, 3)
               .map(b => b.book + '(≈' + b.pyScore + ')').join(' / '));
+            await abFillCounts(fz);
             return send(res, { books: fz, cache: 'pinyin', fuzzy: true,
               hint: '拼音猜测：' + fz[0].pyHint, ttl: null });
           }
         }
       }
       // ★ 单飞：多设备同时点同一本新书只回源一次（原 cached() 不去重，会并发打上游）
-      const raws = await abcache.once('search:' + src + ':' + abcache.normQ(q) + ':' + n,
-        () => abSearchRaw(q, src, n));
+      // ★ v1.7.65：再叠一层**纯内存 5min TTL** 缓存 —— 62 起回源结果刻意不写
+      //   abcache 永久缓存（只摘要会污染书架/续播），导致 Web 上重复搜同一本新书
+      //   每次都要重跑三趟（热词 2~3s、纯冷词 5~11s）。这里只缓存 raw 列表，
+      //   不落盘、不进 abcache、不影响 /v1/resume，纯粹加速重复搜索。
+      //   fresh=1 强制失效并重算；空结果不缓存（skipIf），上游抖动不固化。
+      const rawKey = 'absearch:' + src + ':' + abcache.normQ(q) + ':' + n;
+      if (fresh) cache.delete(rawKey);
+      const raws = await cached(rawKey, () =>
+        abcache.once('search:' + src + ':' + abcache.normQ(q) + ':' + n,
+          () => abSearchRaw(q, src, n)),
+        300000, v => !v || !v.length);
       const rawBooks = abGroupBooks(raws || []);
       const nhS = abNarratorHint(q, rawBooks);
       // ★ v1.7.23：给回源结果打「已缓存」标 —— 缓存的书不一定就是想要的版本
@@ -5302,13 +5702,21 @@ const server = http.createServer(async (req, res) => {
         count: b.count, preview: b.episodes.slice(0, 3).map(e => e.title),
         cached: !!(cachedSet && cachedSet.has(b.source + '|' + b.albumId)),
       }));
-      console.log('[abcache] 搜书回源：' + q + ' → ' + books.length + ' 本（' + src + ' 全量'
-        + (books.filter(b => b.cached).length ? '，' + books.filter(b => b.cached).length + ' 本已缓存' : '') + '）');
+      // ★ v1.7.65：统一补精确总集数 —— **覆盖全部返回书**，不再只探前 6 本未缓存的。
+      //   实测「遮天 → 43 本只补 3 本」⇒ 其余 40 本显示「本次限量搜回条数」，
+      //   用户就看到「遮天只有 5 集」。探针数据必须用到搜索卡片的 count 上。
+      await abFillCounts(books);
+      const nExact = books.filter(b => b.countExact).length;
+      console.log('[abcache] 搜书回源：' + q + ' → ' + books.length + ' 本（' + src + ' 限量三趟'
+        + (books.filter(b => b.cached).length ? '，' + books.filter(b => b.cached).length + ' 本已缓存' : '') + '）'
+        + '，rn=1 探针补 ' + nExact + '/' + books.length + ' 本准集数');
       // ★ v1.7.23：回源空手而归时回退书架 —— 上游抖一下不该把已缓存的书藏没
       if (!books.length) {
         const hits = abcache.search(q);
         if (hits.length) {
-          return send(res, { books: hits.map(abcache.asBook).map(b => Object.assign(b, { cached: true })), cache: 'disk-fallback' });
+          const out = hits.map(r => Object.assign(abcache.asBook(r), { cached: true }));
+          await abFillCounts(out);
+          return send(res, { books: out, cache: 'disk-fallback' });
         }
       }
       // ★ v1.7.2：搜索**只搜不缓存** —— 回源搜到的书不再写「仅摘要」进缓存
@@ -5387,9 +5795,47 @@ const server = http.createServer(async (req, res) => {
       const wantAlbum = (u.searchParams.get('albumId') || '').trim();
       const src = (u.searchParams.get('source') || 'kw').trim();
       const page = Math.max(parseInt(u.searchParams.get('page') || '1', 10) || 1, 1);
-      const size = Math.min(Math.max(parseInt(u.searchParams.get('size') || '50', 10) || 50, 10), 200);
+      // ★ v1.7.65 收口：酷我 albuminfo 的 rn 上限就是 100（kwalbum 内部也钳 100）。
+      //   若这里放行 size=200，单页懒加载只回 100 条却写 size=200 ⇒ Web 分页条按 200
+      //   算总页数，页码与集号错位。统一钳到 100（disk 切片同样遵守，口径一致）。
+      const size = Math.min(Math.max(parseInt(u.searchParams.get('size') || '50', 10) || 50, 10), 100);
       const ep0 = Math.max(parseInt(u.searchParams.get('ep') || '0', 10) || 0, 0);
       if (!q && !wantAlbum) return send(res, { error: '缺 q 或 albumId' }, 400);
+
+      /* ★ v1.7.67 骨架模式（skeleton=1）：只回总数 + 元信息，**不拉集表**。
+         Web 点开一本书时要立刻出页面：先用搜索结果里的集数铺骨架行（0 请求），
+         这个接口只用于「搜索结果的集数不可信」时校准 total——
+         命中永久缓存 0 成本，否则 rn=1 探针（6h 缓存，实测 0.1~0.3s）。
+         集表本身由前端按页增量加载，点开不再是「整片空白等 2~15s」。
+         · 不 putFull、不写任何缓存、不触碰缺集救援逻辑 —— 纯只读探测。 */
+      if (u.searchParams.get('skeleton') === '1') {
+        const skelBase = { skeleton: true, episodes: [], page, size };
+        const rec0 = abcache.getFull(src, wantAlbum, '', q);
+        if (rec0 && !rec0.stale && Array.isArray(rec0.list) && rec0.list.length) {
+          abcache.fillEps(rec0.list);
+          const n0 = rec0.list.filter(x => (Number(x.ep) || 0) > 0).length;
+          if (n0 > 0) {
+            return send(res, Object.assign(skelBase, {
+              book: rec0.book, narrator: rec0.narrator, albumId: rec0.albumId,
+              source: rec0.source || src, total: n0, countExact: true,
+              missing: rec0.missing || 0, cache: 'disk', rev: rec0.rev || 0,
+            }));
+          }
+        }
+        if (/^\d+$/.test(String(wantAlbum || '').trim())) {
+          let m = null;
+          try { m = await kwalbum.probe(wantAlbum); } catch { m = null; }
+          if (m && m.total > 0) {
+            return send(res, Object.assign(skelBase, {
+              book: m.book || q, narrator: m.narrator || '', albumId: String(wantAlbum),
+              source: 'kw', total: m.total, countExact: true, missing: 0,
+              cover: m.cover || '', desc: m.desc || '', cache: 'probe', rev: 0,
+            }));
+          }
+        }
+        // 总数未知：让前端退回「先按页加载、拿到结果再渲染」
+        return send(res, Object.assign(skelBase, { total: 0, countExact: false }));
+      }
 
       // ★ v1.6.9：**永久缓存优先**。原来只有 5 分钟内存缓存（cached('abf:…')），
       //   超时 / 重启就得重跑单发全量 lxSearchAll（2101 集的书一次拉满）。
@@ -5399,14 +5845,34 @@ const server = http.createServer(async (req, res) => {
       let full = null;
       // stale 的记录也取回来（下面要标刷新，并以其真实 key 为准）
       const rec = fresh ? null : abcache.getFull(src, wantAlbum, '', q);
-      if (rec && !rec.stale && Array.isArray(rec.list) && rec.list.length) {
+      /* ★ v1.7.68：请求页**超出缓存集表长度**时不吃缓存切片 ——
+         缓存可能是当年 15s 预算下拉下来的残卷（遮天 3320 条覆盖到第 3366 集），
+         超出的那几页只有上游单页直连拿得到；以前这里返回空切片，
+         设备说「播放第 3500 集」直接被判「已经没有第 N 集了」，其实书里有。
+         标记一下，让下面的单页旁路接手（本页数据仍全部来自上游精确单页，不扫描）。 */
+      if (rec && Array.isArray(rec.list) && rec.list.length) {
+        const pageLo0 = ep0 > 0 ? ep0 : (page - 1) * size + 1;
+        rec.short = pageLo0 > rec.list.length
+          && /^\d+$/.test(String(rec.albumId || wantAlbum || '').trim());
+        if (rec.short) {
+          console.log('[abcache] 缓存残卷（' + rec.list.length + ' 条）不含第 ' + pageLo0
+            + ' 集/页 ⇒ 改单页直连：' + (rec.book || q));
+        }
+      }
+      if (rec && !rec.stale && Array.isArray(rec.list) && rec.list.length && !rec.short) {
         abcache.hit(rec.key);
         full = Object.assign(abcache.asFull(rec), { cache: 'disk' });
       }
       // ★ v1.7.30：集表拼音纠偏 —— 设备若只传了 ASR 错词 q（没带 albumId），
       //   精确 getFull 扑空后用读音找缓存里的正确书，按它的 albumId 取集表，
       //   避免拿错词回源搜到《让你写卖鱼佬…》。本地库命中的情况交给 abl 路由自身。
-      if (!full && !fresh && q && u.searchParams.get('pinyin') !== '0') {
+      // ★ v1.7.66：**带纯数字 albumId 时不做拼音纠偏**。纠偏本意是「只有 ASR 错词、
+      //   没有 albumId」时救场；但现在 Web 明确点了某本书（albumId=100348678），
+      //   纠偏会把请求顶到读音相近的另一本（《盗墓笔记》→《北派盗墓笔记》73429992），
+      //   于是点 A 书播 B 书。albumId 已经足够精确，宁可回源/走单页旁路。
+      if (!full && !fresh && q && u.searchParams.get('pinyin') !== '0'
+          && !(rec && rec.short)
+          && !/^\d+$/.test(String(wantAlbum || '').trim())) {
         const fz = abPinyinFuzzy(q).filter(b => !b.local && b.albumId);
         if (fz.length) {
           const top = fz[0];
@@ -5418,6 +5884,83 @@ const server = http.createServer(async (req, res) => {
             });
             console.log('[pinyin] 集表纠偏：' + q + ' → ' + top.book + '（' + top.albumId + '）');
           }
+        }
+      }
+      /* ★ v1.7.65 单页懒加载旁路（治「点开一本生书要等 15~24s」）：
+         原路径是 lxSearchAll(q2,'all',src) 单发全量枚举，受 lxserver
+         SEARCH_MAX_MS=15000 串行翻页预算拖累。这里改成酷我 albuminfo
+         按目标逻辑页直拉 1~2 页（~0.2~0.5s），且只发精确单请求，
+         不对上游大批量扫描（风控红线）。
+         · 只在「完全没有缓存记录」+ 带纯数字 albumId + 非 fresh 时启用；
+           有 rec（哪怕 stale）仍走原路径，保住已缓存的整本集表与救援行。
+         · 绝不 putFull 落盘 —— 单页只有 50 集，写成整本会污染永久缓存。
+         · whole=1（Web「＋ 缓存」/「缺集救援」专用）跳过本旁路，
+           照旧走整本回源 + putFull，否则那个按钮只会拿到前 200 集、缓存里啥也没多。
+         · 失败（ok:false）自动回落原全量路径，功能零倒退。 */
+      if (!full && (!rec || rec.short) && !fresh && u.searchParams.get('whole') !== '1'
+          && /^\d+$/.test(String(wantAlbum || rec && rec.albumId || '').trim())
+          && (src === 'kw' || src === 'all')) {
+        const albumSel = /^\d+$/.test(String(wantAlbum || '').trim())
+          ? String(wantAlbum).trim() : String(rec.albumId);
+        const logical = ep0 > 0 ? Math.max(1, Math.ceil(ep0 / size)) : page;
+        let kp = null;
+        try { kp = await kwalbum.logicPage(albumSel, logical, size); } catch { kp = null; }
+        /* ★ v1.7.68：ok:true 但 list 为空 = **这一页本来就该是空的**
+           （请求页超出末尾，或「集号不从 1 起」的书跑到真实第一集之前）。
+           v1.7.67 这里要求 list 非空，空页会掉进 15s 全量回源，
+           Web 上表现为「加载失败/转圈半天」。现在直接把空页交回去，
+           顺便把 kp.epFirst（真实第一集）带给前端做自动跳页。 */
+        if (kp && kp.ok && Array.isArray(kp.list)) {
+          const self = selfBase(req);
+          /* ★ v1.7.66：epSeq=true 表示集号是**按上游顺序推算**的（标题里没有全局集号，
+             如「第十章 二上龙虎山08」）。浏览列表够用，但**点播单集**必须校准：
+             沿用既有缺集救援那套精确词搜索（演播 + 书名 + 第N集 → 校验专辑名），
+             命中就把这一行的 rid 换成搜索结果。10 分钟缓存 + 单飞，反复点同一集不重搜。
+             校正失败/搜不到就保持顺序号原样 —— 原 rid 本来就是该位置的真实音频。 */
+          if (kp.epSeq && ep0 > 0) {
+            try {
+              const ph = { book: kp.book || q, narrator: kp.narrator || '',
+                           albumId: albumSel, source: 'kw', list: [] };
+              /* 失败（null）也进 10 分钟缓存：这类「第十章 xx08」书根本搜不出「第N集」，
+                 不缓存就会每点一集都白搜两趟。 */
+              const cand = await cached('seqfix:kw|' + albumSel + ':' + ep0,
+                () => abRescueEp(ph, ep0, 'kw', { fast: true }), 600000);
+              if (cand && cand.rid) {
+                const hit = kp.list.find(x => Number(x.ep) === ep0);
+                if (hit) {
+                  hit.rid = String(cand.rid);
+                  if (cand.title) hit.title = String(cand.title);
+                  /* ★ v1.7.69：只有精确搜索命中的是**别的专辑**才标「补」
+                     （用户定稿：专辑号一样就正常显示）。同专辑说明这一集本来就属于本书，
+                     只是标题里没写全局集号、靠顺序号推算位置才需要校准，出处一致不标。 */
+                  hit.seqFixed = String(cand.albumId || '').trim() !== String(albumSel).trim();
+                  console.log('[kwalbum] 顺序集号校准：' + (kp.book || q) + ' 第' + ep0
+                    + '集 → rid=' + cand.rid
+                    + (hit.seqFixed ? '（跨专辑 ' + (cand.albumId || '?') + '）' : '（同专辑）'));
+                }
+              }
+            } catch (e) {
+              console.log('[kwalbum] 顺序集号校准失败（保持顺序号）：' + (e && e.message || e));
+            }
+          }
+          const episodes = kp.list.map(e => {
+            const t = { title: e.title, artist: kp.narrator, source: 'kw', rid: e.rid };
+            return { ep: e.ep, title: e.title, artist: kp.narrator,
+                     source: 'kw', rid: e.rid, duration: e.duration, url: lazyUrl(self, t),
+                     missing: false, rescued: false, seqFixed: !!e.seqFixed };
+          });
+          console.log('[kwalbum] 单页直连：' + (kp.book || q) + ' 第' + logical + '页 '
+            + kp.list.length + '集 / 共' + kp.total + '集（' + kp.cache + '）');
+          return send(res, {
+            book: kp.book || q, narrator: kp.narrator || '', albumId: String(kp.albumId || wantAlbum),
+            source: 'kw', total: kp.total, page: logical, size,
+            missing: 0, hasMore: !!kp.hasMore, episodes,
+            cache: kp.cache, rev: 0,
+            // 供 Web / 排障识别：这是按需单页，不是整本集表
+            lazy: true, cover: kp.cover || '', desc: kp.desc || '',
+            epSeq: !!kp.epSeq,   // 集号是按顺序推算的（标题无全局集号），点播时已做精确搜索校准
+            epFirst: kp.epFirst || 0,   // ★ v1.7.68 真实第一集（>1 表示本书不从第 1 集起）
+          });
         }
       }
       if (!full) {
@@ -5443,6 +5986,10 @@ const server = http.createServer(async (req, res) => {
             .map(x => ({ ep: x.ep || 0, title: String(x.title || ''), rid: String(x.rid || ''),
                          duration: String(x.duration || ''), artist: String(x.artist || ''),
                          source: String(x.source || 'kw') }));
+          // ★ v1.7.66：落盘前补集号（「天命难违001」这类标题 ep 解析不出 ⇒ 整本 ep=0，
+          //   episodes 过滤 ep>0 后一集不剩，而且这份坏表会被 putFull 永久固化）。
+          const fixed = abcache.fillEps(list);
+          if (fixed) console.log('[abcache] 集号兜底：' + (g0.book || '') + ' 补回 ' + fixed + ' 集（标题尾部序号）');
           list.sort((a, b) => (a.ep > 0 ? a.ep : 1e9) - (b.ep > 0 ? b.ep : 1e9)
             || String(a.title).localeCompare(String(b.title), 'zh-Hans-CN', { numeric: true }));
           return { book: g0.book, narrator: g0.narrator, albumId: g0.albumId,
@@ -5520,6 +6067,8 @@ const server = http.createServer(async (req, res) => {
       //   显示正常；Web 集表却把它们渲染成列表序号（e.ep || (gi+1) → 实测遮天尾部
       //   冒出 2950-2956「都不是集」的行）。磁盘缓存原文不动（番外/序章内容保留），
       //   只在 episodes 应答里滤掉，total / 分页 / 缺集数全部按过滤后的口径算。
+      // ★ v1.7.66：老坏缓存（整本 ep=0）读出来先补集号，否则下面 viewList 一过滤就空了。
+      abcache.fillEps(full.list);
       const viewList = full.list.filter(x => (Number(x.ep) || 0) > 0);
       const total = viewList.length;
       // 定位目标页：指定了 ep 就返回包含该集的那一页（兼容集号缺口）；否则用 page 参数
@@ -5597,6 +6146,7 @@ const server = http.createServer(async (req, res) => {
         // ★ v1.7.10：同 /api/ab/episodes —— 无 rid 也按缺集输出，并显式带 missing:true / rid:''。
         //   /api/abrev 拿到后，页面 ebRevApply 才能把设备侧「带假 rid 的旧占位行」覆盖成
         //   可救援的占位行（它靠 ne.rid || ne.missing 决定是否覆盖）。
+        abcache.fillEps(f.list);   // ★ v1.7.66：书架整本直读同样补集号（老坏缓存自愈）
         const listOut = f.list.map(e => {
           if (!e) return e;
           const miss = !!e.missing || !String(e.rid || '').trim();
@@ -5658,26 +6208,77 @@ const server = http.createServer(async (req, res) => {
       return send(res, { flags: mediaFlags() });
     }
 
+    /* ★★ v1.7.70：本地曲库**按需分页** —— NAS 上有几万首歌时，原来 /api/lib 一次把
+       整份 local 列表塞进一个大 JSON，几 MB 起步、浏览器解析 + 渲染几千行直接卡死/载入失败。
+       新接口与在线 /api/search 同款「问服务端拿一页」：
+         GET /api/lib/local?q=&page=&size=  → {total,page,size,hasMore,list:[{src,title,artist,album,file,url}]}
+       q 在服务端做子串匹配（歌名/歌手/专辑/文件路径），只映射当前页那 size 条，响应体恒定小。
+       ★ v1.7.71：新增 random=1 —— 设备端「随机播放本地音乐」不再为抽 N 首拉整本曲库，
+         服务端在总数里随机抽 size 条返回（等概率、不重复），响应体同样恒定小。 */
+    if (p === '/api/lib/local') {
+      if (!mediaFlags().local) return send(res, { ok: true, off: true, total: 0, page: 1, size: 50, hasMore: false, list: [] });
+      const q = String(u.searchParams.get('q') || '').trim().toLowerCase();
+      const size = Math.min(500, Math.max(1, parseInt(u.searchParams.get('size'), 10) || 50));
+      const random = u.searchParams.get('random') === '1';
+      const all = await local.list().catch(() => []);
+      const matched = q
+        ? all.filter(t => [t.title, t.artist, t.album, t.file]
+          .some(x => String(x || '').toLowerCase().indexOf(q) >= 0))
+        : all;
+      const total = matched.length;
+      const np = Math.max(1, Math.ceil(total / size));
+      let page = Math.max(1, parseInt(u.searchParams.get('page'), 10) || 1);
+      page = Math.min(page, np);
+      // v1.7.71：随机模式在 matched 里等概率抽 size 条（Fisher-Yates 前 size 个），
+      //   不重复、不洗整表；返回体仍是 slice 那一段的映射，设备端零适配。
+      let slice;
+      if (random) {
+        const pool = matched.slice();
+        const take = Math.min(size, pool.length);
+        for (let i = 0; i < take; i++) {
+          const j = i + Math.floor(Math.random() * (pool.length - i));
+          const tmp = pool[i]; pool[i] = pool[j]; pool[j] = tmp;
+        }
+        slice = pool.slice(0, take);
+      } else {
+        slice = matched.slice((page - 1) * size, page * size);
+      }
+      const self = selfBase(req);
+      const enc = f => String(f).split('/').map(encodeURIComponent).join('/');
+      return send(res, {
+        ok: true, off: false, total, page, size, hasMore: !random && page < np, q,
+        ...(random ? { random: 1 } : {}),
+        list: slice.map(t => ({
+          src: 'local', title: t.title, artist: t.artist, album: t.album,
+          file: 'm/' + t.file, url: self + '/m/' + enc(t.file),
+        })),
+      });
+    }
+
     // ★ /api/lib：Web「曲库」页的三块数据源 —— 本地 / 在线 / 网络电台一次拿全。
     //   与 /index.json（给 R1 的、本地+在线拼成一条 tracks）不同，这里**分块返回**，
     //   前端不用再靠 onlineFrom 去切；关掉的块直接给空数组（并标在 off 里）。
+    //   ★ v1.7.70：light=1 时**不吐整份 local**（只给 counts.local），本地交给 /api/lib/local 分页拉。
     if (p === '/api/lib') {
       const F = mediaFlags();
       const n = clampN(u.searchParams.get('n'), 100);
       const fresh = u.searchParams.get('fresh') === '1';
+      const light = u.searchParams.get('light') === '1';
       const [locals, poolList] = await Promise.all([
-        F.local ? local.list().catch(() => []) : [],
+        F.local && !light ? local.list().catch(() => []) : [],
         // ★ v1.7.12.1：Web「换一批」走 deal() —— 全池洗牌抽 n 条，同步零上游请求，
         //   秒回且每次内容都不同（冷却到期时 get(fresh) 只在后台重建，不阻塞本次响应）。
         F.online ? (fresh ? pool.deal(n) : pool.get(n, false)) : [],
       ]);
       const self = selfBase(req);
       const enc = f => String(f).split('/').map(encodeURIComponent).join('/');
+      // light=1 仍要给出本地**真实总数**（本地列表只扫一次、结果在内存里），供分类卡片显示。
+      const localCount = light && F.local ? (local.listSize ? local.listSize() : 0) : locals.length;
       return send(res, {
         updatedAt: new Date().toISOString(),
         off: { local: !F.local, online: !F.online, radio: !F.radio },
         counts: {
-          local: locals.length,
+          local: localCount,
           online: poolList.length,
           radio: F.radio ? local.radios().length : 0,
         },
@@ -6130,6 +6731,29 @@ setTimeout(() => {
     console.error('[radio] warm-up failed: ' + (e && e.message || e));
   }
 }, 4000);
+
+/* ★★ v1.7.65 加固：消掉「容器重启后前 1~2 次点歌首响空」的冷启动窗口。
+   实测重启后第一个全新歌手词 5 源只回来 1 个（0 条 / 4080ms），热态直连
+   同一批源 1.6~3.4s 全部有结果 ⇒ 慢的是「首次建连 + 落雪侧音源脚本初始化」。
+   启动时后台各打 5 源一次**精确小搜**（limit=5，常见词），结果只丢弃、
+   不写任何缓存、不落盘；相当于一次正常点歌的量级，不做批量扫描（风控红线）。
+   预热不等结果、不阻塞 listen，落雪不可达时静默跳过。 */
+setTimeout(() => {
+  try {
+    if (!lxrelay || typeof lxrelay.search !== 'function') return;
+    Promise.all(LX_SRCS.map((s, i) => new Promise(res => {
+      setTimeout(() => {
+        lxrelay.search({ source: s, name: '周杰伦', limit: 5, page: 1,
+                         timeoutMs: 4000 })
+          .then(() => res()).catch(() => res());
+      }, i * 30);
+    }))).then(() => {
+      if (FAST_LOG) console.log('[fast] 启动预热完成：落雪 5 源连接已热');
+    });
+  } catch (e) {
+    console.error('[fast] 启动预热跳过: ' + (e && e.message || e));
+  }
+}, 1500);
 }   // ← if (require.main === module) 结束
 
 // ★ v1.6.0：给测试用的最小出口（不改变运行行为）
