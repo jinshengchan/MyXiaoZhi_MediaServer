@@ -4190,7 +4190,7 @@ const server = http.createServer(async (req, res) => {
        ★ v1.7.53：改成**显式只读白名单**（stats / probe）。以前是 `/api/trans/` 前缀全开，
        而 on / maxmb / purge / prewarm 都是 GET 改状态 —— 局域网里随便哪个页面都能替你
        关转码、清缓存。这几个只给同源用，不放开。 */
-    if (p === '/api/trans/stats' || p === '/api/trans/probe') {
+    if (p === '/api/trans/stats' || p === '/api/trans/probe' || p === '/api/search' || p === '/api/health' || p === '/api/quality' || p === '/api/lyric') {
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
       res.setHeader('Access-Control-Max-Age', '600');
